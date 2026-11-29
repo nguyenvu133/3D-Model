@@ -196,6 +196,93 @@
   Library._thumbScene = null;
   Library._thumbCam = null;
 
+  /* ---------- Thumbnail bất đồng bộ (fix loading đứng 2026-11-29) ----------
+     Vấn đề: renderGrid() gọi generateThumbnail() ĐỒNG BỘ cho cả 19 asset mẫu
+     ngay trong Library.init() (bước 60 "Building UI panels…" của App.boot):
+     9 lần dựng nhân vật chibi đầy đủ + 19 lần render WebGL + toDataURL —
+     đo bằng jsdom đã 479ms/613ms init trên CPU VM nhanh; trên điện thoại yếu
+     khối đồng bộ này thành nhiều giây đến hàng chục giây, màn hình loading
+     đứng yên ở 60% (user báo "đứng ở asset library").
+     Sửa: card render ngay với placeholder icon; thumbnail được tạo SAU boot
+     theo hàng đợi, 2 cái mỗi tick (requestIdleCallback, fallback setTimeout),
+     xong cái nào thì gắn <img> vào đúng card đó. Không mất tính năng nào:
+     thumbnail vẫn đầy đủ, chỉ đến muộn vài trăm ms sau khi boot xong.
+     _requestThumb() trả về dataURL nếu đã cache, ngược lại xếp hàng + null.
+     _drainThumbQueue() bọc try/catch từng asset để 1 thumb hỏng không giết
+     cả hàng đợi. _test: _thumbQueue/_thumbQueued/_thumbDrainTimer. */
+  Library._thumbQueue = [];
+  Library._thumbQueued = {};
+  Library._thumbDrainTimer = null;
+
+  Library._requestThumb = function (asset) {
+    if (!asset || !asset.id) return null;
+    if (Library._thumbs[asset.id]) return Library._thumbs[asset.id];
+    if (!Library._thumbQueued[asset.id]) {
+      Library._thumbQueued[asset.id] = true;
+      Library._thumbQueue.push(asset);
+      Library._scheduleThumbDrain();
+    }
+    return null;
+  };
+
+  Library._scheduleThumbDrain = function () {
+    if (Library._thumbDrainTimer !== null) return;
+    var run = function () {
+      Library._thumbDrainTimer = null;
+      Library._drainThumbQueue();
+    };
+    if (typeof requestIdleCallback === 'function') {
+      Library._thumbDrainTimer = requestIdleCallback(run, { timeout: 500 });
+    } else {
+      Library._thumbDrainTimer = setTimeout(run, 16);
+    }
+  };
+
+  Library._drainThumbQueue = function () {
+    var PER_TICK = 2;
+    var done = 0, guard = 0;
+    while (done < PER_TICK && Library._thumbQueue.length && guard++ < 10) {
+      var asset = Library._thumbQueue.shift();
+      delete Library._thumbQueued[asset.id];
+      if (Library._thumbs[asset.id]) continue;
+      var url = null;
+      try { url = Library.generateThumbnail(asset); } catch (e) { url = null; }
+      if (url) Library._applyThumb(asset, url);
+      done++;
+    }
+    if (Library._thumbQueue.length) Library._scheduleThumbDrain();
+  };
+
+  Library._applyThumb = function (asset, url) {
+    if (!url || !asset || !asset.id) return;
+    /* Card grid (.asset-card): placeholder có class .asset-thumb-ph */
+    U.$$('.asset-card[data-id="' + asset.id + '"]').forEach(function (card) {
+      if (card.querySelector('img')) return;
+      var ph = card.querySelector('.asset-thumb-ph');
+      if (ph) {
+        var img = U.el('img', { src: url, alt: asset.name, draggable: 'false' });
+        ph.parentNode.replaceChild(img, ph);
+      }
+    });
+    /* Dòng list view (.asset-row): thumb nằm trong wrapper .ar-thumb */
+    U.$$('.asset-row[data-id="' + asset.id + '"] .ar-thumb').forEach(function (holder) {
+      if (holder.querySelector('img')) return;
+      holder.innerHTML = '';
+      holder.appendChild(U.el('img', { src: url, alt: asset.name }));
+    });
+    /* Chip "Gần đây" (.ar-chip): icon cũ là các node trước span tên */
+    U.$$('.ar-chip[data-id="' + asset.id + '"]').forEach(function (chip) {
+      if (chip.querySelector('img')) return;
+      var nameSpan = chip.querySelector('span');
+      var img2 = U.el('img', { src: url, alt: asset.name });
+      if (nameSpan) chip.insertBefore(img2, nameSpan);
+      else chip.appendChild(img2);
+      Array.prototype.slice.call(chip.childNodes).forEach(function (k) {
+        if (k !== img2 && k !== nameSpan) chip.removeChild(k);
+      });
+    });
+  };
+
   Library.generateThumbnail = function (asset) {
     if (Library._thumbs[asset.id]) return Library._thumbs[asset.id];
     if (!window.THREE) return null;
@@ -417,7 +504,9 @@
   };
 
   Library._buildCard = function (asset) {
-    const thumb = Library.generateThumbnail(asset);
+    /* Thumb bất đồng bộ (fix loading đứng 2026-11-29): lúc render card chỉ
+       lấy thumb đã cache, chưa có thì xếp hàng đợi + hiện placeholder. */
+    const thumb = Library._thumbs[asset.id] || Library._requestThumb(asset);
     const card = U.el('div', {
       class: 'asset-card' + (Library.selectedAssetId === asset.id ? ' selected' : '') + (asset.favorite ? ' fav' : ''),
       dataset: { id: asset.id },
@@ -453,7 +542,7 @@
     if (thumb) {
       card.appendChild(U.el('img', { src: thumb, alt: asset.name, draggable: 'false' }));
     } else {
-      const ph = U.el('div', { style: 'height:76%;display:grid;place-items:center;color:var(--text-3);' });
+      const ph = U.el('div', { class: 'asset-thumb-ph', style: 'height:76%;display:grid;place-items:center;color:var(--text-3);' });
       ph.innerHTML = U.icon(asset.icon || 'cube', 'ic-lg');
       card.appendChild(ph);
     }
@@ -472,7 +561,8 @@
 
   /* Dòng list view: thumb nhỏ + tên + loại + tris + dung lượng + sao */
   Library._buildRow = function (asset) {
-    const thumb = Library.generateThumbnail(asset);
+    /* Thumb bất đồng bộ (fix loading đứng 2026-11-29): như _buildCard. */
+    const thumb = Library._thumbs[asset.id] || Library._requestThumb(asset);
     const st = Library._assetStats(asset);
     const row = U.el('div', {
       class: 'asset-row' + (Library.selectedAssetId === asset.id ? ' selected' : ''),
@@ -1247,9 +1337,11 @@
     Library._recent.forEach(function (id) {
       const a = Library._findAsset(id);
       if (!a) return;
-      const thumb = Library.generateThumbnail(a);
+      /* Thumb bất đồng bộ (fix loading đứng 2026-11-29): như _buildCard. */
+      const thumb = Library._thumbs[a.id] || Library._requestThumb(a);
       const chip = U.el('div', {
         class: 'ar-chip',
+        dataset: { id: a.id },
         title: a.name,
         onclick: function () { Library.selectAsset(a.id); }
       });

@@ -453,9 +453,16 @@
   Manager.loadDefault = function () {
     /* ưu tiên: kiemhiep* → tripo_* → Meshy_* → file mới nhất bất kỳ */
     /* file://: không có Node bridge server — bỏ qua /api/models, dùng model mặc định */
+    /* Race 8s cho /api/models (fix loading đứng 2026-11-29): fetch trần treo
+       thì loadDefault không bao giờ chạy tiếp; hết 8s thì coi như không có
+       danh sách, dùng model mặc định. Trên Pages /api/models 404 ngay nên
+       không ảnh hưởng đường thường. */
     var listPromise = location.protocol === 'file:'
       ? Promise.resolve({ files: null })
-      : fetch('/api/models').then(function (r) { return r.json(); }).catch(function () { return { files: null }; });
+      : Promise.race([
+          fetch('/api/models').then(function (r) { return r.json(); }).catch(function () { return { files: null }; }),
+          new Promise(function (resolve) { setTimeout(function () { resolve({ files: null }); }, 8000); })
+        ]);
     return listPromise.then(function (list) {
       let url = CONFIG.DEFAULT_MODEL_URL;
       let name = CONFIG.DEFAULT_MODEL_NAME;

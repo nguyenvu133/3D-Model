@@ -128,13 +128,41 @@
     });
   };
 
-  /* Fetch URL → ArrayBuffer (cho model mẫu chuẩn — biết đúng fileSize) */
-  U.readFileViaFetch = function (url) {
+  /* Fetch URL → ArrayBuffer (cho model mẫu chuẩn — biết đúng fileSize).
+     Timeout mặc định 30s (fix loading đứng 2026-11-29): fetch trần không
+     timeout — mạng chập chờn mà fetch treo không phản hồi thì promise không
+     bao giờ settle → App.boot kẹt vĩnh viễn ở bước 85 "Loading sample
+     model…" (overlay không ẩn, không báo lỗi). Hết timeout thì reject để
+     loadDefault rơi về fallback chibi Hero_001 và boot xong. */
+  U.readFileViaFetch = function (url, timeoutMs) {
+    var timeout = timeoutMs || 30000;
     return new Promise(function (resolve, reject) {
-      fetch(url).then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.arrayBuffer();
-      }).then(resolve).catch(reject);
+      var settled = false;
+      var controller = null;
+      try { controller = (typeof AbortController !== 'undefined') ? new AbortController() : null; } catch (e) { controller = null; }
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        if (controller) { try { controller.abort(); } catch (e) {} }
+        reject(new Error('Fetch timeout sau ' + timeout + 'ms: ' + url));
+      }, timeout);
+      var opts = controller ? { signal: controller.signal } : undefined;
+      try {
+        fetch(url, opts).then(function (r) {
+          if (settled) return;
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.arrayBuffer();
+        }).then(function (buf) {
+          if (settled) return;
+          settled = true; clearTimeout(timer); resolve(buf);
+        }).catch(function (err) {
+          if (settled) return;
+          settled = true; clearTimeout(timer); reject(err);
+        });
+      } catch (err) {
+        if (settled) return;
+        settled = true; clearTimeout(timer); reject(err);
+      }
     });
   };
 
