@@ -273,30 +273,39 @@
     PixiStudio.Toolbar.render();
     PixiStudio.Topbar.render();
 
-    getBoot().bootProgress(85, 'Loading sample model (kiemhiep.glb)…');
-    /* Load model mẫu chuẩn — async sau frame đầu để UI hiển thị trước */
+    getBoot().bootProgress(85, 'Ready!');
+    /* FIX kẹt splash 2026-11-30 (user: màn hình đứng ở "Initializing
+       engine…" / "Loading sample model" khi mạng chậm/chết): MÀN HÌNH CHÍNH
+       HIỆN NGAY — không chờ download model asset nữa. Trước đây hideBoot
+       đợi loadDefault() xong (tới 8s race /api + 30s timeout fetch GLB);
+       giờ hideBoot + app:ready chạy ngay sau wiring, model mẫu nạp NỀN
+       sau, xong thì hiện (lỗi → chibi mẫu hiện thay, vẫn trong loadDefault).
+       Lazy-load vẫn TẮT theo lệnh user — chỉ model GLB là tải sau, script
+       vẫn nạp tĩnh đủ ngay từ đầu. */
+    setTimeout(function () {
+      getBoot().hideBoot();
+      App._maybeShowWhatsNew();
+      bus.emit('app:ready', {
+        loadMs: Math.round(performance.now() - (App._bootStart || performance.now()))
+      });
+      bus.emit('notify', {
+        type: 'info', title: 'Chào mừng tới PixiJS Studio × Tripo3D AI Studio',
+        message: 'Orbit: kéo chuột trái · Pan: Shift+trái / chuột phải · Zoom: scroll · Chọn model: click · Gizmo: W/E/R · Views: 1-8',
+        duration: 8000
+      });
+    }, 250);
+
+    /* Load model mẫu chuẩn — NỀN, async sau frame đầu để UI hiển thị trước.
+       Xong thì mới chốt baseline Undo/Redo (baseline = state sau khi model
+       mẫu đã load, như trước đây). */
     requestAnimationFrame(function () {
       setTimeout(function () {
         PixiStudio.Models.loadDefault().then(function () {
-          getBoot().bootProgress(100, 'Ready!');
           /* Undo/Redo toàn diện (v2): baseline = state sau khi model mẫu
              đã load — bước đầu tiên của user undo được về đúng đây. */
           if (PixiStudio.History && PixiStudio.History.captureBaseline) PixiStudio.History.captureBaseline();
-          setTimeout(function () {
-            getBoot().hideBoot();
-            App._maybeShowWhatsNew();
-            bus.emit('app:ready', {
-              loadMs: Math.round(performance.now() - (App._bootStart || performance.now()))
-            });
-            bus.emit('notify', {
-              type: 'info', title: 'Chào mừng tới PixiJS Studio × Tripo3D AI Studio',
-              message: 'Orbit: kéo chuột trái · Pan: Shift+trái / chuột phải · Zoom: scroll · Chọn model: click · Gizmo: W/E/R · Views: 1-8',
-              duration: 8000
-            });
-          }, 250);
         }).catch(function (err) {
           console.error('[App] loadDefault thất bại hoàn toàn:', err);
-          getBoot().hideBoot();
         });
       }, 60);
     });

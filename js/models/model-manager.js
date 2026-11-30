@@ -457,7 +457,13 @@
        thì loadDefault không bao giờ chạy tiếp; hết 8s thì coi như không có
        danh sách, dùng model mặc định. Trên Pages /api/models 404 ngay nên
        không ảnh hưởng đường thường. */
-    var listPromise = location.protocol === 'file:'
+    /* FIX 2026-11-30: mất mạng hẳn (navigator.onLine === false) thì BỎ QUA
+       LUÔN download model asset, về chibi mẫu ngay — không chờ 8s race +
+       30s timeout fetch GLB vô ích. (Mạng "có nhưng chết" vẫn do timeout
+       30s của readFileViaFetch lo; splash giờ đã tách khỏi bước này nên
+       user vẫn dùng được studio trong lúc chờ.) */
+    var offline = (typeof navigator !== 'undefined' && navigator.onLine === false);
+    var listPromise = (location.protocol === 'file:' || offline)
       ? Promise.resolve({ files: null })
       : Promise.race([
           fetch('/api/models').then(function (r) { return r.json(); }).catch(function () { return { files: null }; }),
@@ -480,6 +486,7 @@
         name = chosen.name.replace(/\.glb$/i, '').replace(/^tripo_convert_/i, '').replace(/^Meshy_AI_/i, '').slice(0, 24) || 'Hero_001';
         bus.emit('notify', { type: 'info', title: 'Model mẫu', message: 'Nạp ' + chosen.name + ' (' + (chosen.size / 1048576).toFixed(1) + ' MB)' });
       }
+      if (offline) return Promise.reject(new Error('offline: bo qua download model asset, dung chibi mau'));
       return U.readFileViaFetch(url).then(function (buf) {
         return Manager.loadGLBFromBuffer(buf, name, buf.byteLength);
       });
