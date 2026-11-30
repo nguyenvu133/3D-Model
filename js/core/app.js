@@ -69,9 +69,7 @@
            Track/Stretch/IK) — áp sau Anim/mixer để ghi đè pose mỗi
            frame, trước render. Module tự guard khi chưa có rig. */
         if (PixiStudio.ArpConstraints) PixiStudio.ArpConstraints.update(dt);
-        /* LAZY-LOAD (2026-11-30): Physics nạp sau boot — guard để loop
-           không spam lỗi mỗi frame khi nhóm 'physics' chưa nạp. */
-        if (PixiStudio.Physics) PixiStudio.Physics.step(dt);
+        PixiStudio.Physics.step(dt);
         PixiStudio.GridEnv.pulse(now / 1000);
 
         /* render 3D */
@@ -189,14 +187,6 @@
     } catch (e) { /* private mode / modal chưa sẵn sàng — bỏ qua */ }
   };
 
-  /* LAZY-LOAD (2026-11-30): nạp nền các nhóm nặng sau khi màn hình
-     chính đã hiện (gọi sau hideBoot — không chặn boot). */
-  App._startLazyBackground = function () {
-    try {
-      if (window.PixiStudio && PixiStudio.LazyLoader) PixiStudio.LazyLoader.startBackground();
-    } catch (e) { /* nạp nền lỗi không được chặn boot */ }
-  };
-
   /* ---------- BOOT SEQUENCE ---------- */
   App.boot = function () {
     if (App.booted) return;
@@ -262,11 +252,8 @@
     PixiStudio.Inspector.init();
     PixiStudio.AssetLibrary.init();
     PixiStudio.TimelineUI.init();
-    /* LAZY-LOAD (2026-11-30): AIPanel/Exporter nạp sau boot — guard để
-       boot không throw khi nhóm 'ai'/'export' chưa nạp; onReady của
-       loader sẽ gọi init() khi nhóm nạp xong. */
-    if (PixiStudio.AIPanel) PixiStudio.AIPanel.init();
-    if (PixiStudio.Exporter) PixiStudio.Exporter.init();
+    PixiStudio.AIPanel.init();
+    PixiStudio.Exporter.init();
     if (PixiStudio.SaveManager) PixiStudio.SaveManager.init();
     if (PixiStudio.RigAutoGen) PixiStudio.RigAutoGen.renderPanel();
     if (PixiStudio.MeshyRigging) PixiStudio.MeshyRigging.init();
@@ -297,7 +284,6 @@
           if (PixiStudio.History && PixiStudio.History.captureBaseline) PixiStudio.History.captureBaseline();
           setTimeout(function () {
             getBoot().hideBoot();
-            App._startLazyBackground();
             App._maybeShowWhatsNew();
             bus.emit('app:ready', {
               loadMs: Math.round(performance.now() - (App._bootStart || performance.now()))
@@ -311,7 +297,6 @@
         }).catch(function (err) {
           console.error('[App] loadDefault thất bại hoàn toàn:', err);
           getBoot().hideBoot();
-          App._startLazyBackground();
         });
       }, 60);
     });
