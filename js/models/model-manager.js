@@ -9,7 +9,7 @@
   const U = PixiStudio.Utils;
 
   const CONFIG = {
-    DEFAULT_MODEL_URL: 'assets/models/kiemhiep.glb',
+    DEFAULT_MODEL_URL: 'assets/models/kiem%20hiep.glb', /* file thật có dấu cách: 'kiem hiep.glb' — URL cũ không dấu cách 404 mọi nơi */
     DEFAULT_MODEL_NAME: 'Hero_001',
     TARGET_HEIGHT: 2.0
   };

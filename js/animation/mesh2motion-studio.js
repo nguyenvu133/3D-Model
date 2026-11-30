@@ -48,7 +48,7 @@
     return fetch(p.url).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
       .then(function (buf) { return PixiStudio.Models.loadGLBFromBuffer(buf, p.name, buf.byteLength); })
       .then(function () { bus.emit('notify', { type: 'success', title: 'Preset loaded', message: p.name + ' đã nạp để kiểm thử.' }); })
-      .catch(function (e) { bus.emit('notify', { type: 'error', title: 'Preset lỗi', message: e.message }); });
+      .catch(function (e) { bus.emit('notify', { type: 'error', title: 'Preset lỗi', message: e.message + U.offlineFileHint() }); });
   };
 
   Studio.attachProp = function (kind) {

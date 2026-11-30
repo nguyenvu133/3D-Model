@@ -37,7 +37,7 @@
         bus.emit('notify', { type: 'success', title: 'Model preset loaded', message: preset.name + ' — đã nạp model thật để kiểm thử.' });
         if (PixiStudio.Viewport) PixiStudio.Viewport.focusSelected();
         return true;
-      }).catch(function (e) { bus.emit('notify', { type: 'error', title: 'Load preset lỗi', message: e.message }); return false; });
+      }).catch(function (e) { bus.emit('notify', { type: 'error', title: 'Load preset lỗi', message: e.message + U.offlineFileHint() }); return false; });
     }
     if (preset.type === 'fbx' && PixiStudio.FbxRig) {
       return PixiStudio.FbxRig.loadFromUrl(preset.url).then(function (r) {
@@ -46,7 +46,7 @@
         Studio.last = preset.id;
         bus.emit('notify', { type: 'success', title: 'FBX preset loaded', message: preset.name + ' — Running đang phát trên skeleton thật.' });
         return !!r;
-      }).catch(function (e) { bus.emit('notify', { type: 'error', title: 'Load FBX lỗi', message: e.message }); return false; });
+      }).catch(function (e) { bus.emit('notify', { type: 'error', title: 'Load FBX lỗi', message: e.message + U.offlineFileHint() }); return false; });
     }
     return Promise.resolve(false);
   };

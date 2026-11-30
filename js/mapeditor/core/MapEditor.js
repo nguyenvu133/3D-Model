@@ -942,7 +942,7 @@
   /* ---------- Thần Điêu FBX (nếu có file trong repo) ---------- */
   MapEditor.loadThandieuFor = function (heroId) {
     if (!window.THREE || !THREE.FBXLoader) {
-      MapEditor.notify('Thần Điêu', 'FBXLoader chưa load (cần mạng CDN).', 'error');
+      MapEditor.notify('Thần Điêu', 'FBXLoader chưa load (thử tải lại trang).', 'error');
       return Promise.resolve(false);
     }
     var base = 'models/thandieu/thandieu-Mixamo.fbx';

@@ -134,6 +134,20 @@
      bao giờ settle → App.boot kẹt vĩnh viễn ở bước 85 "Loading sample
      model…" (overlay không ẩn, không báo lỗi). Hết timeout thì reject để
      loadDefault rơi về fallback chibi Hero_001 và boot xong. */
+  /* file:// (mở trực tiếp index.html): trình duyệt CHẶN fetch() đọc file
+     trong thư mục → tính năng cần đọc file local (preset model, /api)
+     chỉ chạy khi mở qua server.bat (localhost). Trả về câu hướng dẫn để
+     gắn vào thông báo lỗi, hoặc '' khi không phải file:// (hành vi cũ
+     giữ nguyên). Dùng offline: thư mục 3D-Model dùng được không mạng. */
+  U.offlineFileHint = function () {
+    try {
+      if (typeof location !== 'undefined' && location.protocol === 'file:') {
+        return ' Mở studio bằng server.bat trong thư mục (localhost) để nạp file từ thư mục assets — trình duyệt chặn đọc file khi mở trực tiếp.';
+      }
+    } catch (e) {}
+    return '';
+  };
+
   U.readFileViaFetch = function (url, timeoutMs) {
     var timeout = timeoutMs || 30000;
     return new Promise(function (resolve, reject) {
