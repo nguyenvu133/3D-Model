@@ -315,7 +315,6 @@
             return ref;
           });
           if (typeof L._refresh === 'function') { try { L._refresh(); } catch (e2) { /* bỏ qua */ } }
-          if (typeof L._persistSafe === 'function') { try { L._persistSafe(); } catch (e3) { /* bỏ qua */ } }
         }
       } catch (e) { /* bỏ qua */ }
     }

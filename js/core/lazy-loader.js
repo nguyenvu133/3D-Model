@@ -191,7 +191,7 @@
       label: 'Asset Library mở rộng',
       page: null,
       files: [
-        'js/assets/fbx-import.js', 'js/assets/asset-library-storage.js',
+        'js/assets/fbx-import.js',
         'js/assets/asset-library-preview.js'
       ],
       onReady: null

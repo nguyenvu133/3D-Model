@@ -10,19 +10,7 @@
   const U = PixiStudio.Utils;
 
   const Importers = {
-    imported: [],       // lịch sử import: {name, type, size, at}
-    /* Stash buffer cho AssetLibraryStore (nhóm B, 2026-11-27):
-       map tên file → { buf (bản copy), size, fileName, ext } cho model,
-       hoặc { dataUrl, size, fileName } cho image/audio nhẹ (<2MB).
-       Store đọc stash này khi nhận bus 'asset:imported' rồi lưu file
-       thật vào IndexedDB. Giữ tối đa 20 file gần nhất. */
-    _fileBuffers: {}
-  };
-
-  Importers._stashBuffer = function (fileName, record) {
-    Importers._fileBuffers[fileName] = record;
-    var keys = Object.keys(Importers._fileBuffers);
-    while (keys.length > 20) delete Importers._fileBuffers[keys.shift()];
+    imported: []       // lịch sử import: {name, type, size, at}
   };
 
   const TYPE_MAP = {
@@ -93,10 +81,6 @@
 
     if (type === 'model') {
       return U.readFileAsArrayBuffer(file).then(function (buf) {
-        /* Stash bản COPY (buf.slice(0)): loader có thể detach/transfer
-           ArrayBuffer gốc khi parse, bản copy giữ nguyên để Store lưu
-           IndexedDB. Xóa stash sau khi Store đã đọc (trong _onImported). */
-        Importers._stashBuffer(file.name, { buf: buf.slice(0), size: file.size, fileName: file.name, ext: ext, type: 'model' });
         if (ext === 'glb' || ext === 'gltf') {
           return PixiStudio.Models.loadGLBFromBuffer(buf, name, file.size);
         } else if (ext === 'fbx') {
@@ -145,10 +129,6 @@
 
     if (type === 'image') {
       return U.readFileAsDataURL(file).then(function (dataUrl) {
-        /* Stash dataURL chỉ khi file nhẹ (<2MB) để Store lưu IndexedDB. */
-        if (file.size < 2 * 1024 * 1024) {
-          Importers._stashBuffer(file.name, { dataUrl: dataUrl, size: file.size, fileName: file.name, ext: ext, type: 'image' });
-        }
         if (PixiStudio.Textures) {
           PixiStudio.Textures.registerTexture(file.name, dataUrl);
         }
@@ -163,9 +143,6 @@
 
     if (type === 'audio') {
       return U.readFileAsDataURL(file).then(function (dataUrl) {
-        if (file.size < 2 * 1024 * 1024) {
-          Importers._stashBuffer(file.name, { dataUrl: dataUrl, size: file.size, fileName: file.name, ext: ext, type: 'audio' });
-        }
         Importers._log(file, 'audio');
         bus.emit('asset:imported', { name: file.name, type: 'audio', size: file.size, url: dataUrl });
         bus.emit('notify', { type: 'info', title: 'Đã thêm audio asset', message: file.name + ' — sẵn dùng cho game runtime' });

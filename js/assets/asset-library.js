@@ -121,36 +121,10 @@
     return a.fileExt;
   };
 
-  /* Persist an toàn — nhóm B có thể thêm Library._persist / AssetLibraryStore sau;
-     chưa có thì chỉ bỏ qua, không chặn UI. */
-  Library._persistSafe = function () {
-    try {
-      if (typeof Library._persist === 'function') { Library._persist(); return; }
-      var Store = window.PixiStudio && PixiStudio.AssetLibraryStore;
-      if (Store && typeof Store.saveLibrary === 'function') { Store.saveLibrary(Library); }
-      else if (Store && typeof Store.save === 'function') { Store.save(Library); }
-    } catch (e) { /* store chưa sẵn sàng — bỏ qua */ }
-  };
-
-  /* _persist "thật": ghi meta qua store nhóm B (asset-library-storage.js)
-     nếu đã load. Lưu ý: script store CHƯA có trong index.html (nhóm A sở
-     hữu) nên lúc này thường no-op — khi nhóm A thêm script tag, persist
-     sẽ chạy mà không cần sửa lại code nhóm C. */
-  Library._persist = function () {
-    try {
-      var Store = window.PixiStudio && PixiStudio.AssetLibraryStore;
-      /* Lưu trữ đã tắt (user 2026-11-28): chặn ngay ở đây vì collectMeta()
-         đọc localStorage ngay cả khi saveMeta đã no-op. Store không có cờ
-         enabled (bản cũ/store giả trong test) thì giữ hành vi cũ. */
-      if (!Store || Store.enabled === false) return;
-      if (typeof Store.saveMeta === 'function') {
-        var meta = (typeof Store.collectMeta === 'function')
-          ? Store.collectMeta()
-          : Library.assets.map(function (a) { return Library._sanitizeAsset(a); });
-        Store.saveMeta(meta);
-      }
-    } catch (e) { /* store chưa sẵn sàng — bỏ qua */ }
-  };
+  /* Tính năng lưu asset ĐÃ XÓA HẲN (user 2026-11-30): không còn
+     _persist/_persistSafe/AssetLibraryStore — nhập asset chỉ dùng trong
+     phiên, mở lại trang thì nhập lại. Dữ liệu cũ (nếu có) được dọn 1 lần
+     ở Library.init (xem _purgeOldStorage). */
 
   Library._touchRecent = function (id) {
     Library._recent = Library._recent.filter(function (x) { return x !== id; });
@@ -642,7 +616,6 @@
     /* Gần đây: ghi dấu load + ghim vào top 5 */
     asset.lastLoadedAt = new Date().toISOString();
     Library._touchRecent(asset.id);
-    Library._persistSafe();
 
     /* Model người dùng import → chỉ chọn + focus (model đã ở trong scene) */
     if (asset.type === 'model') {
@@ -865,7 +838,6 @@
     if (added) {
       Library.renderChips();
       Library.renderGrid();
-      Library._persistSafe(); /* nhóm B+C: auto save meta sau khi thêm asset mới */
       if (!silent) {
         bus.emit('notify', {
           type: 'success', title: 'Asset Library đã cập nhật',
@@ -892,7 +864,6 @@
   };
 
   Library._afterChange = function () {
-    Library._persistSafe();
     Library._refresh();
   };
 
@@ -932,15 +903,6 @@
             if (PixiStudio.Scene && typeof PixiStudio.Scene.deleteObject === 'function') PixiStudio.Scene.deleteObject(a.entry.object3D);
             else if (a.entry.object3D.parent) a.entry.object3D.parent.remove(a.entry.object3D);
           } catch (e) { /* gỡ scene thất bại — asset đã khỏi library */ }
-          /* Xoá file thật trong store (nhóm B) nếu có — guard kỹ vì store làm song song.
-             Dùng removeMeta (xoá cả meta + file) với id bền của store (_storeId || id);
-             nếu chưa có removeMeta thì fallback deleteFile. */
-          try {
-            var Store = window.PixiStudio && PixiStudio.AssetLibraryStore;
-            var storeId = a._storeId || a.id;
-            if (Store && typeof Store.removeMeta === 'function') Store.removeMeta(storeId);
-            else if (Store && typeof Store.deleteFile === 'function') Store.deleteFile(storeId);
-          } catch (e) { /* store chưa sẵn sàng — file gốc có thể còn, báo trong notify dưới */ }
         }
         Library._afterChange();
         /* Undo/Redo toàn diện (v2): push SAU khi asset đã khỏi library
@@ -1175,12 +1137,6 @@
               if (PixiStudio.Scene && typeof PixiStudio.Scene.deleteObject === 'function') PixiStudio.Scene.deleteObject(a.entry.object3D);
               else if (a.entry.object3D.parent) a.entry.object3D.parent.remove(a.entry.object3D);
             } catch (e) { /* bỏ qua */ }
-            try {
-              var Store = window.PixiStudio && PixiStudio.AssetLibraryStore;
-              var storeId = a._storeId || a.id;
-              if (Store && typeof Store.removeMeta === 'function') Store.removeMeta(storeId);
-              else if (Store && typeof Store.deleteFile === 'function') Store.deleteFile(storeId);
-            } catch (e) { /* store chưa sẵn sàng */ }
           }
         });
         Library.assets = Library.assets.filter(function (a) { return ids.indexOf(a.id) === -1; });
@@ -1368,7 +1324,6 @@
 
   Library.setViewMode = function (mode) {
     Library.viewMode = mode === 'list' ? 'list' : 'grid';
-    Library._persistSafe();
     Library.renderGrid();
   };
 
@@ -1459,48 +1414,6 @@
     document.body.appendChild(inp);
   };
 
-  /* Block dung lượng + xóa dữ liệu ở cuối panel Asset Library (nhóm B).
-     Library._persist() đã có sẵn do nhóm C định nghĩa (dòng ~139) — dùng
-     chung, không định nghĩa lại ở đây. */
-  Library.renderStorageBlock = function () {
-    var host = U.$('#page-assets .panel-body');
-    if (!host || U.$('#asset-storage-block')) return;
-    var block = U.el('div', { class: 'section-block', id: 'asset-storage-block', style: 'margin:10px 12px 14px;' }, [
-      U.el('div', { class: 'section-head' }, [
-        U.el('i', { 'data-ic': 'save', class: 'ic' }),
-        document.createTextNode(' Lưu trữ Library')
-      ]),
-      U.el('div', { class: 'section-content' }, [
-        U.el('div', { id: 'asset-storage-usage', class: 'dim small', text: 'Đang tính…' }),
-        U.el('button', {
-          class: 'btn danger block', style: 'margin-top:8px;',
-          html: U.icon('trash') + '<span>Xóa toàn bộ dữ liệu library</span>',
-          onclick: function () {
-            if (PixiStudio.Modals && PixiStudio.Modals.confirm) {
-              PixiStudio.Modals.confirm({
-                title: 'Xóa dữ liệu library?',
-                message: 'Sẽ xóa metadata + toàn bộ file model đã lưu (localStorage + IndexedDB). Model đang mở vẫn còn trong scene, nhưng tắt trang sẽ không tự tải lại nữa.',
-                danger: true, okLabel: 'Xóa hết',
-                onOk: function () { if (PixiStudio.AssetLibraryStore) PixiStudio.AssetLibraryStore.clearAll(); }
-              });
-            } else if (PixiStudio.AssetLibraryStore) {
-              PixiStudio.AssetLibraryStore.clearAll();
-            }
-          }
-        })
-      ])
-    ]);
-    host.appendChild(block);
-    if (PixiStudio.AssetLibraryStore) {
-      if (PixiStudio.AssetLibraryStore.enabled === false) {
-        /* Lưu trữ đã tắt (user 2026-11-28): không đo dung lượng (đo phải đọc
-           localStorage), chỉ để lại nút xóa dữ liệu cũ bên trên. */
-        var usageEl = document.getElementById('asset-storage-usage');
-        if (usageEl) usageEl.textContent = 'Lưu trữ đã tắt — library không tự lưu/khôi phục nữa. Dữ liệu cũ vẫn còn, bấm nút dưới để xóa nếu muốn.';
-      } else PixiStudio.AssetLibraryStore.updateUsageUI();
-    }
-  };
-
   /* Xoá thumbnail cache để vẽ lại (model đổi rig/mesh) */
   Library.invalidateThumb = function (modelId) {
     delete Library._thumbs['model-' + modelId];
@@ -1526,6 +1439,21 @@
     });
   };
 
+  /* Dọn dữ liệu library cũ 1 lần (xóa hẳn tính năng lưu, user 2026-11-30):
+     localStorage `pixistudio.asset-library-v1` + IndexedDB `pixistudio-assets`.
+     Chỉ chạy khi còn key meta (sau lần dọn đầu thì không chạm storage nữa).
+     Bọc try/catch — lỗi dọn không được chặn boot. */
+  Library._purgeOldStorage = function () {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      if (window.localStorage.getItem('pixistudio.asset-library-v1') === null) return;
+      window.localStorage.removeItem('pixistudio.asset-library-v1');
+      if (window.indexedDB && typeof indexedDB.deleteDatabase === 'function') {
+        indexedDB.deleteDatabase('pixistudio-assets');
+      }
+    } catch (e) { /* dọn thất bại — dữ liệu cũ nằm yên, không ai đọc nữa */ }
+  };
+
   /* ---------- INIT ---------- */
   Library.init = function () {
     Library._wireAutoUpdate();
@@ -1535,16 +1463,7 @@
     Library._buildExtraUI();
     Library.renderCollectionOptions();
     Library.renderGrid();
-    Library.renderStorageBlock(); /* nhóm B: block dung lượng + xóa dữ liệu */
-
-    /* AUTO LOAD (nhóm B): khôi phục library đã lưu — chạy async song song
-       với loadDefault ở app.js, store tự guard chống chạy 2 lần.
-       ĐÃ TẮT (user 2026-11-28): Store.enabled=false nên init()/restore()
-       đều no-op — giữ nguyên lời gọi để bật lại chỉ cần đổi cờ. */
-    if (PixiStudio.AssetLibraryStore) {
-      PixiStudio.AssetLibraryStore.init();
-      PixiStudio.AssetLibraryStore.restore();
-    }
+    Library._purgeOldStorage(); /* dọn dữ liệu cũ 1 lần — xem _purgeOldStorage */
 
     /* Search */
     const search = U.$('#asset-search');
