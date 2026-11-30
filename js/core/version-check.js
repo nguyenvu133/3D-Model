@@ -19,6 +19,11 @@
  *   - ĐÃ BOOT XONG mới phát hiện bản mới (vd mạng chậm, fetch về
  *     muộn): KHÔNG ép reload giữa lúc user đang làm việc — chỉ
  *     hiện banner nhỏ dưới màn hình với nút "Tải lại bản mới".
+ *   - Kiểm lại ĐỊNH KỲ mỗi 5 phút (fix cache triệt để 2026-11-30):
+ *     tab mở lâu nhiều ngày không tải lại cũng nhận được bản mới —
+ *     check() đã boot xong thì chỉ hiện banner, không ép reload;
+ *     chưa boot xong mà có bản mới thì tự tải lại 1 lần như thường.
+ *     Bỏ qua lượt kiểm khi tab đang ẩn (document.hidden).
  *
  * KHÔNG dùng service worker, KHÔNG dùng thẻ meta no-cache.
  * ============================================================ */
@@ -28,6 +33,7 @@
   var VERSION_URL = 'version.json';
   var TIMEOUT_MS = 5000;      /* fetch version.json quá 5s → bỏ qua */
   var RELOAD_DELAY_MS = 900;  /* cho user kịp đọc "Đang tải bản mới…" */
+  var RECHECK_MS = 5 * 60 * 1000; /* kiểm lại bản mới mỗi 5 phút (tab mở lâu) */
   var FLAG_KEY = 'pixistudio.update-reloaded'; /* sessionStorage: version đã reload cho */
   var MSG_NEW = '🔄 Đang tải bản mới…';
 
@@ -207,6 +213,26 @@
      còn lại của trang — không chặn boot. */
   try { check(); } catch (e) {}
 
+  /* Kiểm lại định kỳ (fix cache triệt để 2026-11-30): tab mở lâu nhiều
+     ngày không tải lại cũng nhận được bản mới. check() đã có sẵn mọi
+     guard (chỉ reload 1 lần/bản, đã boot thì chỉ hiện banner), nên
+     gọi lại nó là đủ. Ngưỡng chỉnh được qua __VERSION_RECHECK_MS
+     (chỉ dùng khi kiểm thử). */
+  function recheckMs() {
+    var v = window.__VERSION_RECHECK_MS;
+    return (typeof v === 'number' && v > 0) ? v : RECHECK_MS;
+  }
+  try {
+    if (typeof window.fetch === 'function' && typeof setInterval === 'function') {
+      setInterval(function () {
+        try {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          check();
+        } catch (e) {}
+      }, recheckMs());
+    }
+  } catch (e) {}
+
   window.PixiStudio = window.PixiStudio || {};
   window.PixiStudio.VersionCheck = {
     check: check,
@@ -216,6 +242,8 @@
       showUpdating: showUpdating,
       showUpdateBanner: showUpdateBanner,
       fetchLatest: fetchLatest,
+      recheckMs: recheckMs,
+      RECHECK_MS: RECHECK_MS,
       FLAG_KEY: FLAG_KEY,
       TIMEOUT_MS: TIMEOUT_MS
     }
