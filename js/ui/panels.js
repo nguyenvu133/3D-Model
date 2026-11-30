@@ -8,6 +8,17 @@
   const bus = PixiStudio.bus;
   const U = PixiStudio.Utils;
 
+  /* LAZY-LOAD (2026-11-30): đảm bảo nhóm đã nạp rồi mới chạy fn.
+     Nhóm chưa nạp → hiện "Đang tải…" rồi nạp xong mới chạy (không chết
+     lặng, không throw). Loader là core nên luôn có; fallback chạy thẳng
+     nếu loader vắng mặt. */
+  function ensureLazy(group, fn) {
+    var LL = PixiStudio.LazyLoader;
+    if (LL && typeof LL.ensure === 'function') return LL.ensure(group, fn);
+    try { var r = fn ? fn() : undefined; return Promise.resolve(r); }
+    catch (e) { return Promise.reject(e); }
+  }
+
   const Panels = { dropdown: null };
 
   /* ============================================================
@@ -166,27 +177,27 @@
         if (sel) {
           items.push({ sep: true });
           items.push({ label: 'Focus', icon: 'focus', kbd: 'F', onClick: function () { PixiStudio.Viewport.focusSelected(); } });
-          items.push({ label: 'Duplicate', icon: 'duplicate', kbd: 'Ctrl+D', onClick: function () { PixiStudio.Scene.duplicate(sel); } });
-          items.push({ label: 'Rename…', icon: 'edit', onClick: function () { PixiStudio.Modals.prompt({ title: 'Rename', label: 'Tên mới:', value: sel.name || '', onOk: function (v) { if (v.trim()) { PixiStudio.Scene.rename(sel, v.trim()); PixiStudio.Inspector.render(); } } }); } });
-          items.push({ label: 'Auto Rig', icon: 'rig', onClick: function () { PixiStudio.Rig.autoRig(sel); } });
+          items.push({ label: 'Duplicate', icon: 'duplicate', kbd: 'Ctrl+D', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.duplicate(sel); }); } });
+          items.push({ label: 'Rename…', icon: 'edit', onClick: function () { PixiStudio.Modals.prompt({ title: 'Rename', label: 'Tên mới:', value: sel.name || '', onOk: function (v) { if (v.trim()) { ensureLazy('scene', function () { PixiStudio.Scene.rename(sel, v.trim()); PixiStudio.Inspector.render(); }); } } }); } });
+          items.push({ label: 'Auto Rig', icon: 'rig', onClick: function () { ensureLazy('rigging', function () { PixiStudio.Rig.autoRig(sel); }); } });
           if (PixiStudio.Prefab) items.push({ label: 'Save as Prefab…', icon: 'cube', onClick: function () { PixiStudio.Prefab.createFromObjectInteractive(sel); } });
           items.push({ sep: true });
-          items.push({ label: 'Delete', icon: 'trash', kbd: 'Del', onClick: function () { PixiStudio.Scene.deleteObject(sel); } });
+          items.push({ label: 'Delete', icon: 'trash', kbd: 'Del', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.deleteObject(sel); }); } });
         } else {
           items.push({ sep: true });
-          items.push({ label: 'Create Box', icon: 'cube', onClick: function () { PixiStudio.Scene.createPrimitive('box'); } });
-          items.push({ label: 'Create Sphere', icon: 'cube', onClick: function () { PixiStudio.Scene.createPrimitive('sphere'); } });
+          items.push({ label: 'Create Box', icon: 'cube', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.createPrimitive('box'); }); } });
+          items.push({ label: 'Create Sphere', icon: 'cube', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.createPrimitive('sphere'); }); } });
         }
       } else if (data.zone === 'tree') {
         const t = data.target;
         if (t) {
           items.push({ label: 'Select', icon: 'cursor', onClick: function () { PixiStudio.State.select(t); } });
-          items.push({ label: 'Rename…', icon: 'edit', onClick: function () { PixiStudio.Modals.prompt({ title: 'Rename', label: 'Tên mới:', value: t.name || '', onOk: function (v) { if (v.trim()) PixiStudio.Scene.rename(t, v.trim()); PixiStudio.Scene.renderTree(); } }); } });
-          items.push({ label: 'Duplicate', icon: 'duplicate', onClick: function () { PixiStudio.Scene.duplicate(t); } });
+          items.push({ label: 'Rename…', icon: 'edit', onClick: function () { PixiStudio.Modals.prompt({ title: 'Rename', label: 'Tên mới:', value: t.name || '', onOk: function (v) { if (v.trim()) ensureLazy('scene', function () { PixiStudio.Scene.rename(t, v.trim()); PixiStudio.Scene.renderTree(); }); } }); } });
+          items.push({ label: 'Duplicate', icon: 'duplicate', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.duplicate(t); }); } });
           if (PixiStudio.Prefab) items.push({ label: 'Save as Prefab…', icon: 'cube', onClick: function () { PixiStudio.Prefab.createFromObjectInteractive(t); } });
-          items.push({ label: 'Lock / Unlock', icon: 'lock', onClick: function () { PixiStudio.Scene.toggleLock(t); PixiStudio.Scene.renderTree(); } });          items.push({ label: 'Hide / Show', icon: 'eye', onClick: function () { PixiStudio.Scene.toggleVisible(t); PixiStudio.Scene.renderTree(); } });
+          items.push({ label: 'Lock / Unlock', icon: 'lock', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.toggleLock(t); PixiStudio.Scene.renderTree(); }); } });          items.push({ label: 'Hide / Show', icon: 'eye', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.toggleVisible(t); PixiStudio.Scene.renderTree(); }); } });
           items.push({ sep: true });
-          items.push({ label: 'Delete', icon: 'trash', onClick: function () { PixiStudio.Scene.deleteObject(t); } });
+          items.push({ label: 'Delete', icon: 'trash', onClick: function () { ensureLazy('scene', function () { PixiStudio.Scene.deleteObject(t); }); } });
         }
       } else if (data.zone === 'asset') {
         const a = data.asset;
@@ -279,12 +290,15 @@
       document.getElementById('vp-grid-btn').classList.toggle('active', on);
     });
     bind('vp-bones-btn', function () {
-      const on = PixiStudio.Rig.toggleVisibility();
-      document.getElementById('vp-bones-btn').classList.toggle('active', on);
-      if (on && !PixiStudio.Rig.current) {
-        PixiStudio.Rig.autoRig(null);
-        PixiStudio.Rig.toggleVisibility(true);
-      }
+      /* LAZY-LOAD: Rig thuộc nhóm 'rigging' — nạp khi bấm lần đầu. */
+      ensureLazy('rigging', function () {
+        const on = PixiStudio.Rig.toggleVisibility();
+        document.getElementById('vp-bones-btn').classList.toggle('active', on);
+        if (on && !PixiStudio.Rig.current) {
+          PixiStudio.Rig.autoRig(null);
+          PixiStudio.Rig.toggleVisibility(true);
+        }
+      });
     });
     bind('vp-cam-btn', function () { PixiStudio.Viewport.resetCamera(); });
     bind('vp-focus-btn', function () { PixiStudio.Viewport.focusSelected(); });
@@ -335,8 +349,10 @@
         const tool = btn.getAttribute('data-tool');
         if (tool === 'focus') { PixiStudio.Viewport.focusSelected(); return; }
         if (tool === 'bones') {
-          const on = PixiStudio.Rig.toggleVisibility();
-          btn.classList.toggle('active', on);
+          ensureLazy('rigging', function () {
+            const on = PixiStudio.Rig.toggleVisibility();
+            btn.classList.toggle('active', on);
+          });
           return;
         }
         PixiStudio.Shortcuts.setGizmoMode(tool);
@@ -364,7 +380,8 @@
     const topExport = document.getElementById('btn-export-top');
     if (topExport) {
       topExport.addEventListener('click', function () {
-        if (PixiStudio.SaveManager) PixiStudio.SaveManager.openDialog();
+        /* LAZY-LOAD: nhóm 'export' nạp khi bấm lần đầu. */
+        ensureLazy('export', function () { PixiStudio.SaveManager.openDialog(); });
       });
     }
 
@@ -374,8 +391,10 @@
     const topConvert = document.getElementById('btn-convert-glb-fbx');
     if (topConvert) {
       topConvert.addEventListener('click', function () {
-        if (PixiStudio.SaveManager && PixiStudio.SaveManager.convertGLBToMixamoFBX) PixiStudio.SaveManager.convertGLBToMixamoFBX();
-        else bus.emit('notify', { type: 'error', title: 'GLB → FBX Mixamo', message: 'SaveManager chưa sẵn sàng.' });
+        ensureLazy('export', function () {
+          if (PixiStudio.SaveManager && PixiStudio.SaveManager.convertGLBToMixamoFBX) PixiStudio.SaveManager.convertGLBToMixamoFBX();
+          else bus.emit('notify', { type: 'error', title: 'GLB → FBX Mixamo', message: 'SaveManager chưa sẵn sàng.' });
+        });
       });
     }
     /* Topbar "Tối ưu FBX" → tối ưu model đang ở trong scene
@@ -384,13 +403,15 @@
     const topOpt = document.getElementById('btn-optimize-fbx');
     if (topOpt) {
       topOpt.addEventListener('click', function () {
-        if (PixiStudio.SaveManager && PixiStudio.SaveManager.optimizeFBXUnder1MB) {
-          var targetBytes;
-          var sel = document.getElementById('opt-target-size');
-          if (sel && sel.value) { var v = parseInt(sel.value, 10); if (isFinite(v) && v > 0) targetBytes = v; }
-          PixiStudio.SaveManager.optimizeFBXUnder1MB(targetBytes);
-        }
-        else bus.emit('notify', { type: 'error', title: 'Tối ưu FBX', message: 'SaveManager chưa sẵn sàng.' });
+        ensureLazy('export', function () {
+          if (PixiStudio.SaveManager && PixiStudio.SaveManager.optimizeFBXUnder1MB) {
+            var targetBytes;
+            var sel = document.getElementById('opt-target-size');
+            if (sel && sel.value) { var v = parseInt(sel.value, 10); if (isFinite(v) && v > 0) targetBytes = v; }
+            PixiStudio.SaveManager.optimizeFBXUnder1MB(targetBytes);
+          }
+          else bus.emit('notify', { type: 'error', title: 'Tối ưu FBX', message: 'SaveManager chưa sẵn sàng.' });
+        });
       });
     }
     /* Topbar "Tạo Skeleton + Skin" (user 2026-11-28 ~20:37) → 1 bấm tự
@@ -404,8 +425,11 @@
     const topAutoSkeleton = document.getElementById('btn-auto-skeleton');
     if (topAutoSkeleton) {
       topAutoSkeleton.addEventListener('click', function () {
-        if (PixiStudio.AutoRigPro && PixiStudio.AutoRigPro.run) PixiStudio.AutoRigPro.run(null, { export: false });
-        else bus.emit('notify', { type: 'error', title: 'Tạo Skeleton + Skin', message: 'AutoRigPro chưa sẵn sàng.' });
+        /* LAZY-LOAD: AutoRigPro thuộc nhóm 'arp' — nạp khi bấm lần đầu. */
+        ensureLazy('arp', function () {
+          if (PixiStudio.AutoRigPro && PixiStudio.AutoRigPro.run) PixiStudio.AutoRigPro.run(null, { export: false });
+          else bus.emit('notify', { type: 'error', title: 'Tạo Skeleton + Skin', message: 'AutoRigPro chưa sẵn sàng.' });
+        });
       });
     }
     /* Topbar "Auto Rig Pro Blend" → đo landmark + dựng skeleton Mixamo
@@ -415,9 +439,11 @@
     const topAutoRigPro = document.getElementById('btn-auto-rig-pro');
     if (topAutoRigPro) {
       topAutoRigPro.addEventListener('click', function () {
-        if (PixiStudio.ArpPanel && PixiStudio.ArpPanel.open) PixiStudio.ArpPanel.open();
-        else if (PixiStudio.AutoRigPro && PixiStudio.AutoRigPro.run) PixiStudio.AutoRigPro.run();
-        else bus.emit('notify', { type: 'error', title: 'Auto Rig Pro Blend', message: 'AutoRigPro chưa sẵn sàng.' });
+        ensureLazy('arp', function () {
+          if (PixiStudio.ArpPanel && PixiStudio.ArpPanel.open) PixiStudio.ArpPanel.open();
+          else if (PixiStudio.AutoRigPro && PixiStudio.AutoRigPro.run) PixiStudio.AutoRigPro.run();
+          else bus.emit('notify', { type: 'error', title: 'Auto Rig Pro Blend', message: 'AutoRigPro chưa sẵn sàng.' });
+        });
       });
     }
     /* Topbar "Save Mixamo" → xuất FBX Mixamo-safe (mesh-only < 50k
@@ -426,11 +452,13 @@
     const topMixamo = document.getElementById('btn-save-mixamo');
     if (topMixamo) {
       topMixamo.addEventListener('click', function () {
-        if (!PixiStudio.SaveManager) {
-          bus.emit('notify', { type: 'error', title: 'Save Mixamo', message: 'SaveManager chưa sẵn sàng.' });
-          return;
-        }
-        PixiStudio.SaveManager.save('fbx-mixamo');
+        ensureLazy('export', function () {
+          if (!PixiStudio.SaveManager) {
+            bus.emit('notify', { type: 'error', title: 'Save Mixamo', message: 'SaveManager chưa sẵn sàng.' });
+            return;
+          }
+          PixiStudio.SaveManager.save('fbx-mixamo');
+        });
       });
     }
 
@@ -443,8 +471,11 @@
     const topGoldenStandard = document.getElementById('btn-golden-standard');
     if (topGoldenStandard) {
       topGoldenStandard.addEventListener('click', function () {
-        if (PixiStudio.GoldenStandardExport && PixiStudio.GoldenStandardExport.openDialog) PixiStudio.GoldenStandardExport.openDialog();
-        else bus.emit('notify', { type: 'error', title: 'Xuất FBX chuẩn', message: 'GoldenStandardExport chưa sẵn sàng.' });
+        /* LAZY-LOAD: GoldenStandardExport thuộc nhóm 'export'. */
+        ensureLazy('export', function () {
+          if (PixiStudio.GoldenStandardExport && PixiStudio.GoldenStandardExport.openDialog) PixiStudio.GoldenStandardExport.openDialog();
+          else bus.emit('notify', { type: 'error', title: 'Xuất FBX chuẩn', message: 'GoldenStandardExport chưa sẵn sàng.' });
+        });
       });
     }
 
@@ -454,8 +485,10 @@
     const topMixamoRig = document.getElementById('btn-save-mixamo-rig');
     if (topMixamoRig) {
       topMixamoRig.addEventListener('click', function () {
-        if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-mixamo-rig');
-        else bus.emit('notify', { type: 'error', title: 'Save Mixamo Rig', message: 'SaveManager chưa sẵn sàng.' });
+        ensureLazy('export', function () {
+          if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-mixamo-rig');
+          else bus.emit('notify', { type: 'error', title: 'Save Mixamo Rig', message: 'SaveManager chưa sẵn sàng.' });
+        });
       });
     }
     document.addEventListener('keydown', function (e) {
@@ -463,7 +496,7 @@
         const t = e.target;
         if (t && t.tagName && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
         e.preventDefault();
-        if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-mixamo-rig');
+        ensureLazy('export', function () { if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-mixamo-rig'); });
       }
     });
 
@@ -472,8 +505,10 @@
     const topObjZip = document.getElementById('btn-save-objzip');
     if (topObjZip) {
       topObjZip.addEventListener('click', function () {
-        if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('obj-color');
-        else bus.emit('notify', { type: 'error', title: 'Save OBJ ZIP', message: 'SaveManager chưa sẵn sàng.' });
+        ensureLazy('export', function () {
+          if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('obj-color');
+          else bus.emit('notify', { type: 'error', title: 'Save OBJ ZIP', message: 'SaveManager chưa sẵn sàng.' });
+        });
       });
     }
     document.addEventListener('keydown', function (e) {
@@ -481,7 +516,7 @@
         const t = e.target;
         if (t && t.tagName && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
         e.preventDefault();
-        if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('obj-color');
+        ensureLazy('export', function () { if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('obj-color'); });
       }
     });
 
@@ -490,7 +525,7 @@
         const t = e.target;
         if (t && t.tagName && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
         e.preventDefault();
-        if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-mixamo');
+        ensureLazy('export', function () { if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-mixamo'); });
       }
     });
   };

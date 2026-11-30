@@ -308,16 +308,34 @@
   IX.duplicateSelected = function () {
     const sel = PixiStudio.State.get('selection');
     if (!sel) { bus.emit('notify', { type: 'warning', title: 'Duplicate', message: 'Chưa chọn object.' }); return; }
-    PixiStudio.Scene.duplicate(sel);
-    bus.emit('notify', { type: 'success', title: 'Duplicate', message: sel.name + ' → bản sao' });
+    /* LAZY-LOAD: Scene thuộc nhóm 'scene' — nạp khi bấm lần đầu. */
+    var LL = PixiStudio.LazyLoader;
+    if (LL && typeof LL.ensure === 'function') {
+      LL.ensure('scene', function () {
+        PixiStudio.Scene.duplicate(sel);
+        bus.emit('notify', { type: 'success', title: 'Duplicate', message: sel.name + ' → bản sao' });
+      });
+    } else if (PixiStudio.Scene) {
+      PixiStudio.Scene.duplicate(sel);
+      bus.emit('notify', { type: 'success', title: 'Duplicate', message: sel.name + ' → bản sao' });
+    }
   };
 
   IX.deleteSelected = function () {
     const sel = PixiStudio.State.get('selection');
     if (!sel) { bus.emit('notify', { type: 'warning', title: 'Delete', message: 'Chưa chọn object.' }); return; }
-    PixiStudio.Scene.deleteObject(sel);
-    IX.multi = IX.multi.filter(function (o) { return o !== sel; });
-    IX.refreshOutline();
+    var LL2 = PixiStudio.LazyLoader;
+    if (LL2 && typeof LL2.ensure === 'function') {
+      LL2.ensure('scene', function () {
+        PixiStudio.Scene.deleteObject(sel);
+        IX.multi = IX.multi.filter(function (o) { return o !== sel; });
+        IX.refreshOutline();
+      });
+    } else if (PixiStudio.Scene) {
+      PixiStudio.Scene.deleteObject(sel);
+      IX.multi = IX.multi.filter(function (o) { return o !== sel; });
+      IX.refreshOutline();
+    }
   };
 
   IX.setFov = function (v) {
