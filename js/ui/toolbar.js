@@ -8,6 +8,15 @@
   const bus = PixiStudio.bus;
   const U = PixiStudio.Utils;
 
+  /* LAZY-LOAD (2026-11-30): đảm bảo nhóm đã nạp rồi mới chạy fn
+     (giống helper trong panels.js). */
+  function ensureLazy(group, fn) {
+    var LL = PixiStudio.LazyLoader;
+    if (LL && typeof LL.ensure === 'function') return LL.ensure(group, fn);
+    try { var r = fn ? fn() : undefined; return Promise.resolve(r); }
+    catch (e) { return Promise.reject(e); }
+  }
+
   const TOOLS = [
     { id: 'assets', name: 'Assets', icon: 'assets' },
     { id: 'model', name: 'Model', icon: 'model' },
@@ -282,10 +291,11 @@
 
     body.appendChild(U.el('h4', { text: 'Export Center' }));
     const items = [
-      ['GLB (binary)', function () { PixiStudio.Exporter.showDialog(); }],
+      /* LAZY-LOAD: Exporter thuộc nhóm 'export' — nạp khi bấm lần đầu. */
+      ['GLB (binary)', function () { ensureLazy('export', function () { PixiStudio.Exporter.showDialog(); }); }],
       ['Project JSON', function () { PixiStudio.Storage.exportProjectFile('pixi-studio-project'); }],
-      ['Game Ready Manifest', function () { PixiStudio.Exporter.buildGame(); }],
-      ['WebM Video 5s', function () { PixiStudio.Exporter.recordWebM(); }]
+      ['Game Ready Manifest', function () { ensureLazy('export', function () { PixiStudio.Exporter.buildGame(); }); }],
+      ['WebM Video 5s', function () { ensureLazy('export', function () { PixiStudio.Exporter.recordWebM(); }); }]
     ];
     items.forEach(function (it) {
       body.appendChild(U.el('button', { class: 'btn block', style: 'margin-bottom:7px;', text: it[0], onclick: it[1] }));

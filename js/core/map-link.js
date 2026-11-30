@@ -39,6 +39,13 @@
   MapLink.openMapEditor = function () {
     try {
       if (!window.MapEditor || !MapLink._hasDeps()) {
+        /* LAZY-LOAD (2026-11-30): nhóm 'mapeditor' nạp sau boot — nạp
+           rồi mở lại; nếu nạp lỗi thì loader tự báo lỗi. */
+        var LL = PixiStudio.LazyLoader;
+        if (LL && typeof LL.ensure === 'function') {
+          LL.ensure('mapeditor', function () { MapLink.openMapEditor(); });
+          return false;
+        }
         notify('error', 'Map Editor', 'Thiếu module liên kết (SceneData/SharedScene). Kiểm tra lại script trong index.html.');
         return false;
       }
@@ -318,6 +325,14 @@
    * Mọi lỗi try/catch + notify tiếng Việt, không crash Studio. */
   MapLink.importSharedFromFile = function (file) {
     if (!file) return Promise.resolve(false);
+    /* LAZY-LOAD: SharedScene thuộc nhóm 'mapeditor' — nạp rồi import lại. */
+    if (!window.MapEditor || !window.MapEditor.SharedScene) {
+      var LL = PixiStudio.LazyLoader;
+      if (LL && typeof LL.ensure === 'function') {
+        return LL.ensure('mapeditor', function () { return MapLink.importSharedFromFile(file); });
+      }
+      return Promise.resolve(false);
+    }
     return window.MapEditor.SharedScene.readFileAsText(file).then(function (text) {
       var doc;
       try { doc = JSON.parse(text); } catch (e) { throw new Error('File JSON không hợp lệ'); }
@@ -364,6 +379,16 @@
   MapLink.init = function () {
     try {
       MapLink._bindButtons();
+      /* LAZY-LOAD: URL có ?scene= nhưng nhóm 'mapeditor'/'scene' chưa
+         nạp (nạp nền sau boot) — đợi nạp xong rồi mới import. */
+      var params = (typeof URLSearchParams !== 'undefined')
+        ? new URLSearchParams(window.location.search) : null;
+      var hasShared = params && (params.get('scene') || params.get('import'));
+      if (hasShared && PixiStudio.LazyLoader && typeof PixiStudio.LazyLoader.ensureAll === 'function' &&
+          (!MapLink._hasDeps() || !PixiStudio.Scene)) {
+        PixiStudio.LazyLoader.ensureAll(['mapeditor', 'scene'], function () { MapLink.checkIncoming(); });
+        return;
+      }
       MapLink.checkIncoming();
     } catch (err) {
       console.error('[MapLink] init lỗi:', err);

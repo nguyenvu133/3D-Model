@@ -137,12 +137,17 @@
   };
 
   Topbar.updateStatus = function () {
-    /* AI dot */
-    const st = PixiStudio.AI.Tripo.status();
-    const dot = document.getElementById('sb-ai-dot');
-    const label = document.getElementById('sb-ai-state');
-    if (dot) dot.className = 'dot ' + (st.connected ? 'warn' : 'off');
-    if (label) label.textContent = st.connected ? 'Connected · ' + st.mode : 'Not connected';
+    /* AI dot — LAZY-LOAD (2026-11-30): AI thuộc nhóm 'ai', chưa nạp thì
+       để mặc định "Not connected"; khi nhóm nạp xong, onReady của loader
+       gọi lại updateStatus() nên dot sẽ hiện đúng. */
+    const AI = PixiStudio.AI;
+    if (AI && AI.Tripo) {
+      const st = AI.Tripo.status();
+      const dot = document.getElementById('sb-ai-dot');
+      const label = document.getElementById('sb-ai-state');
+      if (dot) dot.className = 'dot ' + (st.connected ? 'warn' : 'off');
+      if (label) label.textContent = st.connected ? 'Connected · ' + st.mode : 'Not connected';
+    }
     /* engine label */
     const engine = document.getElementById('sb-engine');
     if (engine) {
@@ -446,6 +451,13 @@
   Topbar._showLocalMenu = function (anchor) {
     const menu = PixiStudio.Panels.dropdown;
     const rect = anchor.getBoundingClientRect();
+    /* LAZY-LOAD (2026-11-30): AI thuộc nhóm 'ai' — chưa nạp thì nạp
+       rồi mở lại menu (tránh throw khi bấm menu trước khi nhóm nạp). */
+    if (!PixiStudio.AI || !PixiStudio.AI.Tripo) {
+      var LL = PixiStudio.LazyLoader;
+      if (LL && typeof LL.ensure === 'function') LL.ensure('ai', function () { Topbar._showLocalMenu(anchor); });
+      return;
+    }
     const st = PixiStudio.AI.Tripo.status();
     const items = [
       { title: 'Local AI Status' },

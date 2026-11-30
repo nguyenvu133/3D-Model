@@ -152,10 +152,20 @@
   SmartPanel._bind = function () {
     const q = function (id) { return el(id); };
 
+    /* LAZY-LOAD (2026-11-30): module chưa nạp → nạp nhóm của nó rồi
+       bấm lại nút (reclick). An toàn vì sau khi nạp, guard `if (!X)`
+       không còn kích hoạt nên không lặp. */
+    function ensureReclick(group, btnId) {
+      var LL = PixiStudio.LazyLoader;
+      if (LL && typeof LL.ensure === 'function') {
+        LL.ensure(group, function () { var b = q(btnId); if (b) b.click(); });
+      }
+    }
+
     // Export presets
     if (q('sp-preset-apply')) q('sp-preset-apply').onclick = function () {
       const P = PixiStudio.ExportPresets;
-      if (!P) return;
+      if (!P) { ensureReclick('export', 'sp-preset-apply'); return; }
       const id = q('sp-preset').value;
       P.setCurrent(id);
       if (PixiStudio.SaveManager && PixiStudio.SaveManager.setExportPreset) PixiStudio.SaveManager.setExportPreset(id);
@@ -167,7 +177,7 @@
     // IK
     if (q('sp-ik-solve')) q('sp-ik-solve').onclick = function () {
       const IK = PixiStudio.IKSolver;
-      if (!IK) return;
+      if (!IK) { ensureReclick('anim', 'sp-ik-solve'); return; }
       const limb = q('sp-ik-limb').value;
       const res = IK.solveLimb(null, limb,
         { x: +q('sp-ik-x').value, y: +q('sp-ik-y').value, z: +q('sp-ik-z').value });
@@ -176,7 +186,7 @@
     };
     if (q('sp-ik-hold')) q('sp-ik-hold').onclick = function () {
       const IK = PixiStudio.IKSolver;
-      if (!IK) return;
+      if (!IK) { ensureReclick('anim', 'sp-ik-hold'); return; }
       IK.setTarget(q('sp-ik-limb').value, +q('sp-ik-x').value, +q('sp-ik-y').value, +q('sp-ik-z').value);
       notify('success', 'IK Solver', 'Đã giữ target mỗi frame — tay/chân sẽ theo điểm này khi animation chạy.');
     };
@@ -186,7 +196,7 @@
     };
     if (q('sp-ik-plant')) q('sp-ik-plant').onclick = function () {
       const IK = PixiStudio.IKSolver;
-      if (!IK) return;
+      if (!IK) { ensureReclick('anim', 'sp-ik-plant'); return; }
       const res = IK.plantFeet();
       notify(res.ok ? 'success' : 'error', 'Foot Plant',
         res.ok ? ('Chân đã chạm đất' + (res.lifted > 0 ? ' (nâng model ' + (res.lifted * 100).toFixed(1) + 'cm)' : '')) : 'Cần rig trước.');
@@ -195,19 +205,19 @@
     // Blend
     if (q('sp-blend-go')) q('sp-blend-go').onclick = function () {
       const B = PixiStudio.AnimBlender;
-      if (!B) return;
+      if (!B) { ensureReclick('anim', 'sp-blend-go'); return; }
       const ok = B.blend(q('sp-blend-from').value, q('sp-blend-to').value, +q('sp-blend-dur').value);
       if (!ok) notify('warning', 'Animation Blender', 'Cần rig có đủ 2 clip.');
     };
     if (q('sp-mask-go')) q('sp-mask-go').onclick = function () {
       const B = PixiStudio.AnimBlender;
-      if (!B) return;
+      if (!B) { ensureReclick('anim', 'sp-mask-go'); return; }
       const ok = B.maskBlend(q('sp-mask-base').value, q('sp-mask-over').value, q('sp-mask-part').value, 1);
       if (!ok) notify('warning', 'Animation Blender', 'Mask Blend cần rig + 2 clip (overlay phải có track nhóm xương đó).');
     };
     if (q('sp-add-go')) q('sp-add-go').onclick = function () {
       const B = PixiStudio.AnimBlender;
-      if (!B) return;
+      if (!B) { ensureReclick('anim', 'sp-add-go'); return; }
       const ok = B.additive(q('sp-add-base').value, q('sp-add-over').value, 0.7);
       if (!ok) notify('warning', 'Animation Blender', 'Additive cần rig + 2 clip.');
     };
@@ -218,7 +228,7 @@
     // Pose
     if (q('sp-pose-save')) q('sp-pose-save').onclick = function () {
       const PL = PixiStudio.PoseLibrary;
-      if (!PL) return;
+      if (!PL) { ensureReclick('anim', 'sp-pose-save'); return; }
       const name = (q('sp-pose-name').value || '').trim() || ('Pose ' + new Date().toLocaleTimeString('vi-VN'));
       if (PL.save(name)) { SmartPanel._refreshPoseList(); notify('success', 'Pose Library', 'Đã lưu pose "' + name + '".'); }
       else notify('error', 'Pose Library', 'Chưa có rig để lưu pose.');
@@ -226,7 +236,10 @@
     document.querySelectorAll('.sp-pose-builtin').forEach(function (b) {
       b.onclick = function () {
         const PL = PixiStudio.PoseLibrary;
-        if (PL && PL.applyBuiltin(b.getAttribute('data-pose'))) notify('success', 'Pose Library', 'Đã áp ' + b.getAttribute('data-pose') + '.');
+        /* LAZY-LOAD: chỉ reclick khi module chưa nạp; khi PL đã có mà
+           applyBuiltin() thất bại (chưa rig) thì báo như cũ, không lặp. */
+        if (!PL) { var LL = PixiStudio.LazyLoader; if (LL && typeof LL.ensure === 'function') LL.ensure('anim', function () { b.click(); }); return; }
+        if (PL.applyBuiltin(b.getAttribute('data-pose'))) notify('success', 'Pose Library', 'Đã áp ' + b.getAttribute('data-pose') + '.');
         else notify('warning', 'Pose Library', 'Cần rig trước.');
       };
     });
@@ -234,7 +247,14 @@
     // Character controller
     if (q('sp-cc-enable')) q('sp-cc-enable').onchange = function () {
       const CC = PixiStudio.CharacterController;
-      if (!CC) return;
+      /* LAZY-LOAD: checkbox không reclick được — nạp nhóm 'rigging'
+         rồi dispatch lại sự kiện change (checkbox vẫn giữ trạng thái
+         user vừa bấm). */
+      if (!CC) {
+        var LL = PixiStudio.LazyLoader;
+        if (LL && typeof LL.ensure === 'function') LL.ensure('rigging', function () { var c = q('sp-cc-enable'); if (c) c.dispatchEvent(new Event('change')); });
+        return;
+      }
       const on = q('sp-cc-enable').checked;
       if (on) {
         if (!CC.attach()) { q('sp-cc-enable').checked = false; notify('warning', 'Character Controller', 'Cần rig trước.'); return; }
@@ -289,7 +309,7 @@
     // Scene director
     if (q('sp-stage-go')) q('sp-stage-go').onclick = function () {
       const SD = PixiStudio.SceneDirector;
-      if (!SD) return;
+      if (!SD) { ensureReclick('scene', 'sp-stage-go'); return; }
       const objs = [];
       if (PixiStudio.Scene && PixiStudio.Scene.registry) {
         for (const uuid in PixiStudio.Scene.registry) {
@@ -307,7 +327,8 @@
     if (q('sp-stage-snap')) q('sp-stage-snap').onclick = function () {
       const SD = PixiStudio.SceneDirector;
       const t = currentTarget();
-      if (SD && t) {
+      if (!SD) { ensureReclick('scene', 'sp-stage-snap'); return; }
+      if (t) {
         const dy = SD.groundSnap(t);
         notify('success', 'Scene Director', 'Đã snap mặt đất (dịch ' + (dy * 100).toFixed(1) + 'cm).');
       }
