@@ -62,7 +62,6 @@
     category: 'All',
     search: '',
     selectedAssetId: 'char-1',
-    _thumbs: {},
     /* --- trạng thái mở rộng --- */
     fileType: 'All',
     sort: 'default',
@@ -121,10 +120,11 @@
     return a.fileExt;
   };
 
-  /* Tính năng lưu asset ĐÃ XÓA HẲN (user 2026-11-30): không còn
-     _persist/_persistSafe/AssetLibraryStore — nhập asset chỉ dùng trong
-     phiên, mở lại trang thì nhập lại. Dữ liệu cũ (nếu có) được dọn 1 lần
-     ở Library.init (xem _purgeOldStorage). */
+  /* Tính năng lưu asset ĐÃ XÓA HẲN (user 2026-11-30) + CACHE CŨNG ĐÃ XÓA
+     HẲN (user 2026-11-30): không còn _persist/_persistSafe/
+     AssetLibraryStore, không còn _thumbs/_purgeOldStorage/invalidateThumb
+     — nhập asset chỉ dùng trong phiên, mở lại trang thì nhập lại;
+     thumbnail vẽ mới mỗi lần cần, không lưu lại. */
 
   Library._touchRecent = function (id) {
     Library._recent = Library._recent.filter(function (x) { return x !== id; });
@@ -181,7 +181,8 @@
      theo hàng đợi, 2 cái mỗi tick (requestIdleCallback, fallback setTimeout),
      xong cái nào thì gắn <img> vào đúng card đó. Không mất tính năng nào:
      thumbnail vẫn đầy đủ, chỉ đến muộn vài trăm ms sau khi boot xong.
-     _requestThumb() trả về dataURL nếu đã cache, ngược lại xếp hàng + null.
+     _requestThumb() xếp hàng + trả null; thumbnail VẼ MỚI MỖI LẦN, không
+     cache (user 2026-11-30: bỏ toàn bộ cache).
      _drainThumbQueue() bọc try/catch từng asset để 1 thumb hỏng không giết
      cả hàng đợi. _test: _thumbQueue/_thumbQueued/_thumbDrainTimer. */
   Library._thumbQueue = [];
@@ -190,7 +191,6 @@
 
   Library._requestThumb = function (asset) {
     if (!asset || !asset.id) return null;
-    if (Library._thumbs[asset.id]) return Library._thumbs[asset.id];
     if (!Library._thumbQueued[asset.id]) {
       Library._thumbQueued[asset.id] = true;
       Library._thumbQueue.push(asset);
@@ -218,7 +218,6 @@
     while (done < PER_TICK && Library._thumbQueue.length && guard++ < 10) {
       var asset = Library._thumbQueue.shift();
       delete Library._thumbQueued[asset.id];
-      if (Library._thumbs[asset.id]) continue;
       var url = null;
       try { url = Library.generateThumbnail(asset); } catch (e) { url = null; }
       if (url) Library._applyThumb(asset, url);
@@ -258,7 +257,6 @@
   };
 
   Library.generateThumbnail = function (asset) {
-    if (Library._thumbs[asset.id]) return Library._thumbs[asset.id];
     if (!window.THREE) return null;
 
     let object3D = null;
@@ -337,7 +335,6 @@
     ctx.drawImage(tmp.domElement, 0, 0, 128, 136);
 
     const dataUrl = out.toDataURL('image/png');
-    Library._thumbs[asset.id] = dataUrl;
     return dataUrl;
   };
 
@@ -479,8 +476,8 @@
 
   Library._buildCard = function (asset) {
     /* Thumb bất đồng bộ (fix loading đứng 2026-11-29): lúc render card chỉ
-       lấy thumb đã cache, chưa có thì xếp hàng đợi + hiện placeholder. */
-    const thumb = Library._thumbs[asset.id] || Library._requestThumb(asset);
+       xếp hàng đợi vẽ thumbnail mới + hiện placeholder (không cache). */
+    const thumb = Library._requestThumb(asset);
     const card = U.el('div', {
       class: 'asset-card' + (Library.selectedAssetId === asset.id ? ' selected' : '') + (asset.favorite ? ' fav' : ''),
       dataset: { id: asset.id },
@@ -536,7 +533,7 @@
   /* Dòng list view: thumb nhỏ + tên + loại + tris + dung lượng + sao */
   Library._buildRow = function (asset) {
     /* Thumb bất đồng bộ (fix loading đứng 2026-11-29): như _buildCard. */
-    const thumb = Library._thumbs[asset.id] || Library._requestThumb(asset);
+    const thumb = Library._requestThumb(asset);
     const st = Library._assetStats(asset);
     const row = U.el('div', {
       class: 'asset-row' + (Library.selectedAssetId === asset.id ? ' selected' : ''),
@@ -1294,7 +1291,7 @@
       const a = Library._findAsset(id);
       if (!a) return;
       /* Thumb bất đồng bộ (fix loading đứng 2026-11-29): như _buildCard. */
-      const thumb = Library._thumbs[a.id] || Library._requestThumb(a);
+      const thumb = Library._requestThumb(a);
       const chip = U.el('div', {
         class: 'ar-chip',
         dataset: { id: a.id },
@@ -1414,11 +1411,6 @@
     document.body.appendChild(inp);
   };
 
-  /* Xoá thumbnail cache để vẽ lại (model đổi rig/mesh) */
-  Library.invalidateThumb = function (modelId) {
-    delete Library._thumbs['model-' + modelId];
-  };
-
   Library._wireAutoUpdate = function () {
     if (Library._wired) return;
     Library._wired = true;
@@ -1427,31 +1419,10 @@
       if (d && d.type === 'model') setTimeout(function () { Library.syncImportedModels(false); }, 60);
     });
     bus.on('model:removed', function (d) {
-      if (d && d.id) Library.invalidateThumb(d.id);
       setTimeout(function () { Library.syncImportedModels(true); }, 60);
     });
-    /* model đổi mesh (rig/skin/optimize) → vẽ lại thumbnail */
-    ['rig:created', 'rig:autogen', 'model:stats-updated'].forEach(function (ev) {
-      bus.on(ev, function () {
-        const cur = PixiStudio.Models.getCurrent && PixiStudio.Models.getCurrent();
-        if (cur) Library.invalidateThumb(cur.id);
-      });
-    });
-  };
-
-  /* Dọn dữ liệu library cũ 1 lần (xóa hẳn tính năng lưu, user 2026-11-30):
-     localStorage `pixistudio.asset-library-v1` + IndexedDB `pixistudio-assets`.
-     Chỉ chạy khi còn key meta (sau lần dọn đầu thì không chạm storage nữa).
-     Bọc try/catch — lỗi dọn không được chặn boot. */
-  Library._purgeOldStorage = function () {
-    try {
-      if (typeof window === 'undefined' || !window.localStorage) return;
-      if (window.localStorage.getItem('pixistudio.asset-library-v1') === null) return;
-      window.localStorage.removeItem('pixistudio.asset-library-v1');
-      if (window.indexedDB && typeof indexedDB.deleteDatabase === 'function') {
-        indexedDB.deleteDatabase('pixistudio-assets');
-      }
-    } catch (e) { /* dọn thất bại — dữ liệu cũ nằm yên, không ai đọc nữa */ }
+    /* model đổi mesh (rig/skin/optimize) → thumbnail vẽ mới ở lần render
+       lưới sau (không còn cache để xóa — user 2026-11-30). */
   };
 
   /* ---------- INIT ---------- */
@@ -1463,7 +1434,6 @@
     Library._buildExtraUI();
     Library.renderCollectionOptions();
     Library.renderGrid();
-    Library._purgeOldStorage(); /* dọn dữ liệu cũ 1 lần — xem _purgeOldStorage */
 
     /* Search */
     const search = U.$('#asset-search');
@@ -1489,7 +1459,6 @@
     const refreshBtn = U.$('#asset-refresh-btn');
     if (refreshBtn) {
       refreshBtn.addEventListener('click', function () {
-        Library._thumbs = {};
         Library.renderGrid();
         bus.emit('notify', { type: 'success', title: 'Asset Library', message: 'Đã render lại toàn bộ thumbnail 3D' });
       });

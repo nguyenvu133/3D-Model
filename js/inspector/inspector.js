@@ -46,10 +46,13 @@
     const entry = sel.userData && sel.userData.modelEntry;
     const card = U.el('div', { class: 'sel-card' });
     const thumb = U.el('div', { class: 'sel-thumb' });
-    /* dùng thumbnail đã render nếu là asset sample */
+    /* dùng thumbnail vẽ mới nếu là asset sample (không còn cache _thumbs
+       — user 2026-11-30 bỏ toàn bộ cache; vẽ mới mỗi lần chọn) */
     const libMatch = PixiStudio.AssetLibrary && PixiStudio.AssetLibrary.assets.find(function (a) { return a.name === sel.name; });
-    if (libMatch && PixiStudio.AssetLibrary._thumbs[libMatch.id]) {
-      thumb.appendChild(U.el('img', { src: PixiStudio.AssetLibrary._thumbs[libMatch.id] }));
+    let thumbUrl = null;
+    try { thumbUrl = libMatch && PixiStudio.AssetLibrary.generateThumbnail(libMatch); } catch (e) { thumbUrl = null; }
+    if (thumbUrl) {
+      thumb.appendChild(U.el('img', { src: thumbUrl }));
     } else {
       thumb.innerHTML = U.icon('character', 'ic-lg');
     }
