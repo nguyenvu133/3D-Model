@@ -42,18 +42,6 @@
     });
   };
 
-  /* LAZY-LOAD (2026-11-30): pixi-7.4.3.min.js nạp sau boot — lúc
-     Manager.init() chạy thì window.PIXI chưa có nên overlay chưa được
-     tạo. Loader gọi hàm này khi nhóm 'pixi' nạp xong (idempotent). */
-  Manager._activatePixiOverlay = function () {
-    if (!window.PIXI) return false;
-    if (!PixiStudio.PixiRenderer) return false;
-    if (PixiStudio.PixiRenderer.app) return true; /* đã có rồi */
-    PixiStudio.PixiRenderer.failed = false;
-    var app = PixiStudio.PixiRenderer.create(Manager.pixiCanvas, Manager.container);
-    return !!app;
-  };
-
   Manager._setupResize = function () {
     const container = Manager.container;
     if (!container) return;
@@ -165,9 +153,6 @@
     if (mode !== 'three' && mode !== 'pixi') return;
     Manager.mode = mode;
     if (mode === 'pixi') {
-      /* Pixi overlay có thể chưa được tạo (nhóm 'pixi' nạp sau boot) —
-         thử tạo ngay nếu PIXI đã có. */
-      if (PixiStudio.PixiRenderer && !PixiStudio.PixiRenderer.app) Manager._activatePixiOverlay();
       /* Pixi standalone mode: ẩn three canvas */
       Manager.threeCanvas.style.visibility = 'hidden';
       PixiStudio.PixiRenderer.setEnabled(true);

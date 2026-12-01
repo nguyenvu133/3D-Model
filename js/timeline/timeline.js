@@ -68,10 +68,7 @@
     /* Sequence / GIF / Video */
     bind('tl-sequence-btn', function () {
       bus.emit('notify', { type: 'info', title: 'Sequence Export', message: 'Dùng Render & Export panel — render frame hiện tại ở độ phân giải tuỳ chọn.' });
-      /* LAZY-LOAD: Exporter thuộc nhóm 'export' — nạp khi bấm lần đầu. */
-      var LL = PixiStudio.LazyLoader;
-      if (LL && typeof LL.ensure === 'function') LL.ensure('export', function () { PixiStudio.Exporter.showDialog('sequence'); });
-      else if (PixiStudio.Exporter) PixiStudio.Exporter.showDialog('sequence');
+      PixiStudio.Exporter.showDialog('sequence');
     });
     bind('tl-gif-btn', function () {
       bus.emit('notify', {
@@ -80,11 +77,7 @@
         duration: 6000
       });
     });
-    bind('tl-video-btn', function () {
-      var LL = PixiStudio.LazyLoader;
-      if (LL && typeof LL.ensure === 'function') LL.ensure('export', function () { PixiStudio.Exporter.recordWebM(); });
-      else if (PixiStudio.Exporter) PixiStudio.Exporter.recordWebM();
-    });
+    bind('tl-video-btn', function () { PixiStudio.Exporter.recordWebM(); });
 
     /* Scrubbing trên ruler + lanes */
     TimelineUI._setupScrub(TimelineUI.rulerEl);

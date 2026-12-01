@@ -18,29 +18,7 @@
     });
   };
 
-  /* LAZY-LOAD (2026-11-30): đảm bảo nhóm đã nạp rồi mới chạy fn. */
-  function ensureLazy(group, fn) {
-    var LL = PixiStudio.LazyLoader;
-    if (LL && typeof LL.ensure === 'function') return LL.ensure(group, fn);
-    try { var r = fn ? fn() : undefined; return Promise.resolve(r); }
-    catch (e) { return Promise.reject(e); }
-  }
-
   Shortcuts.init = function () {
-    /* LAZY-LOAD: shim Ctrl+S (capture phase, đăng ký TRƯỚC listener
-       capture của SaveManager). SaveManager chưa nạp → nạp nhóm
-       'export' rồi mới gọi SaveManager.save('project') (đúng hành vi
-       Ctrl+S của save-manager.js:3851). SaveManager đã có → để
-       listener của chính nó xử lý (đăng ký sau, chạy sau). */
-    document.addEventListener('keydown', function (e) {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !e.shiftKey) {
-        if (PixiStudio.SaveManager) return; /* để SaveManager tự xử lý */
-        e.preventDefault();
-        e.stopPropagation();
-        ensureLazy('export', function () { PixiStudio.SaveManager.save('project'); });
-      }
-    }, true);
-
     document.addEventListener('keydown', function (e) {
       const target = e.target;
       const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
@@ -58,7 +36,7 @@
           return;
         }
         if (key === 'y') { e.preventDefault(); PixiStudio.History.redo(); return; }
-        if (key === 'd') { e.preventDefault(); ensureLazy('scene', function () { PixiStudio.Scene.duplicate(PixiStudio.State.get('selection')); }); return; }
+        if (key === 'd') { e.preventDefault(); PixiStudio.Scene.duplicate(PixiStudio.State.get('selection')); return; }
         if (key === 'c' && PixiStudio.Timeline.keys.selectedKey) { e.preventDefault(); PixiStudio.Timeline.keys.copySelected(); return; }
         if (key === 'v' && !typing) { e.preventDefault(); PixiStudio.Timeline.keys.paste(); return; }
         return;
@@ -152,7 +130,7 @@
         if (PixiStudio.Timeline.keys.selectedKey) {
           PixiStudio.Timeline.keys.deleteSelected();
         } else {
-          ensureLazy('scene', function () { PixiStudio.Scene.deleteObject(PixiStudio.State.get('selection')); });
+          PixiStudio.Scene.deleteObject(PixiStudio.State.get('selection'));
         }
         return;
       }

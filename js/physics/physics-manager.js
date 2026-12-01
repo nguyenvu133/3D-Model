@@ -201,9 +201,7 @@
     Object.keys(Physics.bodies).forEach(function (uuid) {
       const body = Physics.bodies[uuid];
       if (!body.sim || body._inEngine) return; /* body trong engine: engine đã xử lý */
-      /* LAZY-LOAD (2026-11-30): Scene nạp sau boot — guard để step()
-         không throw mỗi frame khi nhóm 'scene' chưa nạp. */
-      const reg = (PixiStudio.Scene && PixiStudio.Scene.registry) ? PixiStudio.Scene.registry[uuid] : null;
+      const reg = PixiStudio.Scene.registry[uuid];
       const obj = (reg && reg.object3D) || null;
       if (!obj || !obj.parent) return;
 

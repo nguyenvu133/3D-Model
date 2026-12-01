@@ -21,11 +21,7 @@
     document.getElementById('scene-body').classList.toggle('hidden', tab !== 'scene');
     document.getElementById('properties-body').classList.toggle('hidden', tab !== 'properties');
     document.getElementById('performance-body').classList.toggle('hidden', tab !== 'performance');
-    /* LAZY-LOAD: Scene thuộc nhóm 'scene' — nạp khi mở tab lần đầu. */
-    if (tab === 'scene') {
-      if (PixiStudio.Scene) PixiStudio.Scene.renderTree();
-      else if (PixiStudio.LazyLoader) PixiStudio.LazyLoader.ensure('scene', function () { PixiStudio.Scene.renderTree(); });
-    }
+    if (tab === 'scene') PixiStudio.Scene.renderTree();
     if (tab === 'performance') PixiStudio.Perf.renderPanel();
     if (tab === 'properties') Inspector.renderProperties();
   };
@@ -323,17 +319,7 @@
       U.el('div', { class: 'section-head' }, [U.el('span', { html: U.icon('physics') }), U.el('span', { text: 'Physics' })])
     ]);
     const psc = U.el('div', { class: 'section-content' });
-    /* LAZY-LOAD: Physics nạp sau boot — guard để render() không throw
-       khi nhóm 'physics' chưa nạp; nạp xong render lại inspector 1 lần. */
-    if (PixiStudio.Physics && PixiStudio.Physics.renderSection) {
-      PixiStudio.Physics.renderSection(psc, sel);
-    } else if (PixiStudio.LazyLoader && !Inspector._physicsLoadQueued) {
-      Inspector._physicsLoadQueued = true;
-      PixiStudio.LazyLoader.ensure('physics', function () {
-        Inspector._physicsLoadQueued = false;
-        try { if (PixiStudio.Inspector) PixiStudio.Inspector.render(); } catch (e) { /* bỏ qua */ }
-      });
-    }
+    PixiStudio.Physics.renderSection(psc, sel);
     physSection.appendChild(psc);
     body.appendChild(physSection);
   };
@@ -443,10 +429,7 @@
     if (addBtn) {
       addBtn.addEventListener('click', function () {
         PixiStudio.Modals.pickPrimitive(function (kind) {
-          /* LAZY-LOAD: Scene thuộc nhóm 'scene' — nạp khi bấm lần đầu. */
-          var LL = PixiStudio.LazyLoader;
-          if (LL && typeof LL.ensure === 'function') LL.ensure('scene', function () { PixiStudio.Scene.createPrimitive(kind); });
-          else if (PixiStudio.Scene) PixiStudio.Scene.createPrimitive(kind);
+          PixiStudio.Scene.createPrimitive(kind);
           Inspector.showTab('scene');
         });
       });
