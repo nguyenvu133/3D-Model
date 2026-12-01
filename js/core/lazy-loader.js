@@ -1,6 +1,10 @@
 /* ============================================================
  * core/lazy-loader.js — Lazy-load các nhóm tính năng nặng
- * (fix lần đầu mở trang nặng 6.32 MB — 2026-11-30)
+ * (2026-12-01 — fix chip tải nền đơ đứng hình trên mạng chậm: chip cập
+ * nhật theo từng file; ETA trung thực theo tốc độ gần đây, không hiện
+ * số giả khi chậm; tự tạm dừng tải nền khi mạng chết/chậm + nút Tải
+ * tiếp; Hủy/tạm dừng thì nhóm dừng sau file đang tải, không chạy tới
+ * hết nhóm; bấm dùng tính năng vẫn tải được nhóm đó.)
  *
  * Vấn đề: index.html cũ tải 175 script (~6.20 MB) + 9 CSS ngay lúc
  * mở trang, tất cả đều parser-blocking — mạng chậm là đứng ở splash.
@@ -246,8 +250,15 @@
   var inited = {};   /* name -> true (onReady đã chạy 1 lần) */
   var progressCbs = [];
   var bg = {
-    running: false, cancelled: false, queue: [],
-    totalFiles: 0, doneFiles: 0, startedAt: 0, currentGroup: null, currentFile: null
+    running: false, cancelled: false, paused: false, queue: [],
+    totalFiles: 0, doneFiles: 0, startedAt: 0, currentGroup: null, currentFile: null,
+    /* Chống kẹt chip (2026-12-01): đếm lỗi file liên tiếp + mốc lần xong
+       file gần nhất (để tự tạm dừng khi mạng chết/chậm); recentDone =
+       mốc thời gian ≤6 lần xong file gần nhất (tính ETA theo tốc độ
+       gần đây, không dùng tốc độ trung bình từ lúc bắt đầu). */
+    consecFails: 0, lastDoneAt: 0, recentDone: [],
+    signal: null /* {aborted:false} của nhóm đang nạp nền — Hủy/tạm dừng
+                    thì nhóm dừng sau file đang tải, không chạy tới hết nhóm. */
   };
 
   function groupLabel(name) {
@@ -272,6 +283,29 @@
       if (typeof v === 'number' && v > 0) return v;
     } catch (e) { /* bỏ qua */ }
     return 30000;
+  }
+  /* ---------- Ngưỡng chống kẹt (chỉnh qua window.__LAZYLOAD_* khi kiểm thử) ----------
+   * stallMs: không file nào xong trong từng này thì mạng coi như chết.
+   * maxConsecFails: từng này file lỗi liên tiếp thì mạng coi như chết.
+   * watchdogMs: chu kỳ soi. slowGapMs: không xong file trong từng này
+   * thì chip hết hiện ETA (đang chờ mạng). maxEtaSec: ETA ước tính quá
+   * từng này thì chip chỉ nói "mạng rất chậm", không bịa số "~N phút". */
+  function optMs(name, def) {
+    try {
+      var v = window[name];
+      if (typeof v === 'number' && v > 0) return v;
+    } catch (e) { /* bỏ qua */ }
+    return def;
+  }
+  function stallMs() { return optMs('__LAZYLOAD_STALL_MS', 90000); }
+  function maxConsecFails() { return optMs('__LAZYLOAD_MAX_CONSEC_FAILS', 3); }
+  function watchdogMs() { return optMs('__LAZYLOAD_WATCHDOG_MS', 5000); }
+  function slowGapMs() { return optMs('__LAZYLOAD_SLOW_GAP_MS', 20000); }
+  function maxEtaSec() { return optMs('__LAZYLOAD_MAX_ETA_S', 300); }
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec >= 60) return Math.floor(sec / 60) + ' phút ' + (sec % 60) + 's';
+    return sec + 's';
   }
   function loadScript(src) {
     return new Promise(function (resolve, reject) {
@@ -299,25 +333,44 @@
     return attempt(0);
   }
 
-  /* ---------- Nạp 1 nhóm (cache + dedupe + deps) ---------- */
-  function loadGroup(name) {
+  /* ---------- Nạp 1 nhóm (cache + dedupe + deps) ----------
+   * opts.signal: {aborted} của tải nền — Hủy/tự tạm dừng thì nhóm dừng
+   * sau file đang tải (không chạy tới hết nhóm). Đường ensure() không
+   * truyền signal nên không bị dừng. */
+  function loadGroup(name, opts) {
     var g = GROUPS[name];
     if (!g) return Promise.reject(new Error('Nhóm lazy-load không tồn tại: ' + name));
     if (state[name] === 'loaded') return Promise.resolve();
     if (pending[name]) return pending[name];
+    opts = opts || {};
+    var signal = opts.signal || null;
+    function aborted() { return !!(signal && signal.aborted); }
     state[name] = 'loading';
     var chain = Promise.resolve();
     (g.deps || []).forEach(function (dep) {
-      chain = chain.then(function () { return loadGroup(dep); });
+      chain = chain.then(function () {
+        if (aborted()) return Promise.reject(new Error('Đã dừng tải nền: ' + name));
+        return loadGroup(dep, opts);
+      });
     });
     g.files.forEach(function (f) {
       chain = chain.then(function () {
+        if (aborted()) return Promise.reject(new Error('Đã dừng tải nền: ' + name));
         bg.currentGroup = name;
         bg.currentFile = f;
         emitProgress({ type: 'file-start', group: name, file: f, doneFiles: bg.doneFiles, totalFiles: bg.totalFiles });
         return loadFileWithFallback(f).then(function () {
           bg.doneFiles++;
+          bg.consecFails = 0;
+          bg.lastDoneAt = Date.now();
+          bg.recentDone.push(bg.lastDoneAt);
+          if (bg.recentDone.length > 6) bg.recentDone.shift();
           emitProgress({ type: 'file-done', group: name, file: f, doneFiles: bg.doneFiles, totalFiles: bg.totalFiles });
+        }, function (err) {
+          /* Đếm lỗi file liên tiếp (mọi đường nạp đều đếm — bằng chứng
+             mạng chết là chung; watchdog chỉ soi khi tải nền đang chạy). */
+          bg.consecFails++;
+          throw err;
         });
       });
     });
@@ -354,6 +407,16 @@
     } catch (e) { /* bỏ qua */ }
   }
 
+  /* Nạp theo yêu cầu: nhóm bị dừng giữa chừng do tải nền tự tạm dừng /
+     Hủy (lỗi 'Đã dừng tải nền') thì thử lại ngay 1 lần — đó là dừng có
+     chủ ý của tải nền, không phải lỗi mạng; bấm dùng phải chạy được. */
+  function loadForEnsure(group) {
+    return loadGroup(group).catch(function (err) {
+      if (err && String(err.message || '').indexOf('Đã dừng tải nền') === 0) return loadGroup(group);
+      throw err;
+    });
+  }
+
   /* ---------- Nạp theo yêu cầu (bấm nút) ----------
    * Nhóm đã nạp → chạy fn ngay. Chưa nạp → báo "Đang tải…", nạp xong
    * mới chạy fn. Lỗi → notify rõ tên file rồi RESOLVE (không reject).
@@ -377,7 +440,7 @@
     if (state[group] !== 'loading' && !opts.silent) {
       notify('info', 'Đang tải…', 'Đang tải ' + groupLabel(group) + ' — xong sẽ chạy ngay.');
     }
-    return loadGroup(group).then(function () {
+    return loadForEnsure(group).then(function () {
       try { return fn ? fn() : undefined; }
       catch (e) { notify('error', 'Lỗi', (e && e.message) || String(e)); return undefined; }
     }).catch(function (err) {
@@ -388,7 +451,7 @@
   function ensureAll(groups, fn, opts) {
     var chain = Promise.resolve();
     (groups || []).forEach(function (g) {
-      chain = chain.then(function () { return loadGroup(g); });
+      chain = chain.then(function () { return loadForEnsure(g); });
     });
     return chain.then(function () {
       try { return fn ? fn() : undefined; }
@@ -409,6 +472,7 @@
   }
 
   var chipEl = null;
+  var chipMode = null; /* 'loading' | 'paused' */
   function chip() {
     if (chipEl) return chipEl;
     var el = document.createElement('div');
@@ -416,21 +480,72 @@
     el.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:9000;min-width:230px;max-width:300px;' +
       'background:rgba(20,22,34,.94);color:#eef1f8;border:1px solid #3a4060;border-radius:10px;' +
       'padding:9px 11px;font:12px/1.5 system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.45);';
-    el.innerHTML =
-      '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">' +
-      '<b id="lazyload-chip-title" style="font-size:12px;">Đang tải thêm tính năng…</b>' +
-      '<button id="lazyload-chip-cancel" style="flex:none;padding:2px 9px;border-radius:6px;border:1px solid #666;background:transparent;color:#eef1f8;cursor:pointer;font-size:12px;">Hủy</button>' +
-      '</div>' +
-      '<div style="height:6px;background:#2c3350;border-radius:3px;margin:7px 0 5px;overflow:hidden;">' +
-      '<div id="lazyload-chip-bar" style="height:100%;width:0%;background:#713bff;border-radius:3px;transition:width .2s;"></div>' +
-      '</div>' +
-      '<div id="lazyload-chip-detail" style="opacity:.85;font-size:11px;">Chuẩn bị…</div>';
-    var cancelBtn = el.querySelector('#lazyload-chip-cancel');
-    if (cancelBtn) cancelBtn.addEventListener('click', function () { cancelBackground(); });
+    /* 1 listener duy nhất (delegate): renderChipInner() vẽ lại innerHTML
+       khi đổi chế độ nên không gắn listener riêng từng nút. */
+    el.addEventListener('click', function (e) {
+      var id = e.target && e.target.id;
+      if (id === 'lazyload-chip-cancel') cancelBackground();
+      else if (id === 'lazyload-chip-resume') resumeBackground();
+    });
     document.body.appendChild(el);
     chipEl = el;
+    renderChipInner('loading');
     return el;
   }
+  /* Vẽ lại khung chip theo chế độ (chỉ gọi khi đổi chế độ — cập nhật
+     %/tên file hằng ngày dùng updateChip, không vẽ lại cả khung). */
+  function renderChipInner(mode) {
+    if (!chipEl) return;
+    chipMode = mode;
+    var buttons;
+    var title;
+    if (mode === 'paused') {
+      title = 'Mạng chậm — đã tạm dừng tải nền';
+      buttons =
+        '<button id="lazyload-chip-resume" style="flex:1;padding:4px 9px;border-radius:6px;border:1px solid #713bff;background:#713bff;color:#fff;cursor:pointer;font-size:12px;">Tải tiếp</button>' +
+        '<button id="lazyload-chip-cancel" style="flex:1;padding:4px 9px;border-radius:6px;border:1px solid #666;background:transparent;color:#eef1f8;cursor:pointer;font-size:12px;">Hủy</button>';
+      chipEl.innerHTML =
+        '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">' +
+        '<b id="lazyload-chip-title" style="font-size:12px;">' + title + '</b>' +
+        '</div>' +
+        '<div style="display:flex;gap:8px;margin-top:8px;">' + buttons + '</div>' +
+        '<div style="height:6px;background:#2c3350;border-radius:3px;margin:7px 0 5px;overflow:hidden;">' +
+        '<div id="lazyload-chip-bar" style="height:100%;width:0%;background:#713bff;border-radius:3px;transition:width .2s;"></div>' +
+        '</div>' +
+        '<div id="lazyload-chip-detail" style="opacity:.85;font-size:11px;">Chuẩn bị…</div>';
+    } else {
+      title = 'Đang tải thêm tính năng…';
+      buttons =
+        '<button id="lazyload-chip-cancel" style="flex:none;padding:2px 9px;border-radius:6px;border:1px solid #666;background:transparent;color:#eef1f8;cursor:pointer;font-size:12px;">Hủy</button>';
+      chipEl.innerHTML =
+        '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">' +
+        '<b id="lazyload-chip-title" style="font-size:12px;">' + title + '</b>' +
+        buttons +
+        '</div>' +
+        '<div style="height:6px;background:#2c3350;border-radius:3px;margin:7px 0 5px;overflow:hidden;">' +
+        '<div id="lazyload-chip-bar" style="height:100%;width:0%;background:#713bff;border-radius:3px;transition:width .2s;"></div>' +
+        '</div>' +
+        '<div id="lazyload-chip-detail" style="opacity:.85;font-size:11px;">Chuẩn bị…</div>';
+    }
+    updateChip();
+  }
+  /* ETA theo tốc độ HOÀN THÀNH GẦN ĐÂY (≤6 file gần nhất), hoặc null khi
+     chưa đủ mẫu. Không dùng tốc độ trung bình từ lúc bắt đầu — mạng sập
+     giữa chừng thì số cũ thành số nói dối (vd "~49s" lúc mạng 68 B/s). */
+  function recentEtaSec() {
+    var t = bg.recentDone;
+    if (t.length < 2) return null;
+    var span = (t[t.length - 1] - t[0]) / 1000;
+    if (span < 1) return null; /* xong quá nhanh/chưa đủ mẫu — chưa ước tính */
+    var rate = (t.length - 1) / span; /* file/giây */
+    if (!(rate > 0)) return null;
+    var remain = bg.totalFiles - bg.doneFiles;
+    if (remain <= 0) return 0;
+    return remain / rate;
+  }
+  /* ETA trung thực (2026-12-01): khi quá chậm (không file nào xong
+     >slowGapMs, hoặc ETA >5 phút) thì KHÔNG hiện "~Ns" nữa — chỉ hiện
+     thời gian đã trôi + "mạng rất chậm"/"đang chờ mạng". */
   function updateChip() {
     if (!chipEl) return;
     var total = bg.totalFiles, done = bg.doneFiles;
@@ -438,52 +553,134 @@
     var bar = chipEl.querySelector('#lazyload-chip-bar');
     if (bar) bar.style.width = pct + '%';
     var detail = chipEl.querySelector('#lazyload-chip-detail');
-    if (detail) {
-      var eta = '';
-      if (done > 0 && total > done) {
-        var elapsed = (Date.now() - bg.startedAt) / 1000;
-        var left = Math.max(0, Math.round(elapsed / done * (total - done)));
-        eta = ' · còn ~' + (left >= 60 ? Math.round(left / 60) + ' phút' : left + 's');
-      }
-      var fileName = bg.currentFile ? bg.currentFile.split('/').pop() : '';
-      detail.textContent = pct + '% · ' + (bg.currentGroup ? groupLabel(bg.currentGroup) : '') +
-        ' (' + done + '/' + total + ' file)' + (fileName ? ' · ' + fileName : '') + eta;
+    if (!detail) return;
+    var now = Date.now();
+    var elapsed = Math.max(0, Math.round((now - bg.startedAt) / 1000));
+    var fileName = bg.currentFile ? bg.currentFile.split('/').pop() : '';
+    var head = pct + '% · ' + (bg.currentGroup ? groupLabel(bg.currentGroup) : '') +
+      ' (' + done + '/' + total + ' file)' + (fileName ? ' · ' + fileName : '');
+    if (bg.paused) {
+      detail.textContent = head + ' · đã ' + fmtDur(elapsed) + ' — mạng chậm, đã tạm dừng.';
+      return;
+    }
+    var gapMs = slowGapMs();
+    if (done <= 0) {
+      detail.textContent = head + (elapsed * 1000 >= gapMs
+        ? ' · đang chờ file đầu tiên… (đã ' + fmtDur(elapsed) + ')' : '');
+      return;
+    }
+    if (now - bg.lastDoneAt >= gapMs) {
+      detail.textContent = head + ' · đang chờ mạng… (đã ' + fmtDur(elapsed) + ')';
+      return;
+    }
+    var eta = recentEtaSec();
+    if (eta === null) {
+      detail.textContent = head + ' · đã ' + fmtDur(elapsed);
+    } else if (eta > maxEtaSec()) {
+      detail.textContent = head + ' · mạng rất chậm (đã ' + fmtDur(elapsed) + ')';
+    } else {
+      detail.textContent = head + ' · còn ~' + fmtDur(eta);
     }
   }
+  /* Chip cập nhật theo TỪNG file (2026-12-01 — trước đây chỉ cập nhật
+     sau mỗi NHÓM nên nhóm lớn như arp 48 file làm chip đứng yên nhiều
+     phút, trông như đơ). */
+  progressCbs.push(function () { updateChip(); });
   function hideChip() {
     if (chipEl && chipEl.parentNode) chipEl.parentNode.removeChild(chipEl);
     chipEl = null;
+    chipMode = null;
+  }
+
+  /* ---------- Canh mạng chết/chậm khi tải nền (2026-12-01) ----------
+   * Watchdog chạy mỗi vài giây trong lúc tải nền đang chạy: tự tạm dừng
+   * khi (a) N file lỗi liên tiếp, hoặc (b) không file nào xong trong
+   * stallMs. Chỉ soi tải nền — đường ensure() không bị dừng (nó chỉ
+   * góp số liệu lỗi/xong chung). */
+  var watchTimer = null;
+  function startWatchdog() {
+    stopWatchdog();
+    try { watchTimer = setInterval(checkStall, watchdogMs()); } catch (e) { /* bỏ qua */ }
+  }
+  function stopWatchdog() {
+    if (watchTimer !== null) { try { clearInterval(watchTimer); } catch (e) { /* bỏ qua */ } watchTimer = null; }
+  }
+  function checkStall() {
+    if (!bg.running || bg.paused || bg.cancelled) { stopWatchdog(); return; }
+    updateChip(); /* làm mới chữ "đang chờ mạng…" khi kẹt giữa file */
+    if (bg.consecFails >= maxConsecFails()) { autoPauseBackground('fail'); return; }
+    if (Date.now() - bg.lastDoneAt >= stallMs()) { autoPauseBackground('stall'); }
+  }
+  function autoPauseBackground(reason) {
+    if (!bg.running || bg.paused) return;
+    bg.paused = true;
+    bg.running = false;
+    if (bg.signal) bg.signal.aborted = true;
+    stopWatchdog();
+    if (chipEl) renderChipInner('paused');
+    notify('warning', 'Mạng chậm — đã tạm dừng tải nền',
+      reason === 'fail'
+        ? 'Tải nền dừng sau ' + bg.consecFails + ' file lỗi liên tiếp. Bấm Tải tiếp để chạy tiếp — bấm dùng tính năng vẫn tải được nhóm đó.'
+        : 'Không file nào tải xong trong ' + Math.round(stallMs() / 1000) + 's. Bấm Tải tiếp để chạy tiếp — bấm dùng tính năng vẫn tải được nhóm đó.');
+    try { console.log('[LazyLoader] auto-pause (' + reason + '): ' + bg.doneFiles + '/' + bg.totalFiles); } catch (e) { /* bỏ qua */ }
+  }
+  function resumeBackground() {
+    if (!bg.paused) return;
+    bg.paused = false;
+    bg.cancelled = false;
+    bg.consecFails = 0;
+    bg.lastDoneAt = Date.now();
+    bg.recentDone = [];
+    /* Chạy tiếp các nhóm còn lại + thử lại nhóm failed (state !== 'loaded').
+       totalFiles GIỮ NGUYÊN (doneFiles đếm chung mọi đường nạp). */
+    bg.queue = BACKGROUND_ORDER.filter(function (n) { return state[n] !== 'loaded'; });
+    if (!bg.queue.length) { hideChip(); return; }
+    bg.running = true;
+    if (chipEl) renderChipInner('loading'); else chip();
+    startWatchdog();
+    stepBackground();
   }
 
   function startBackground() {
     if (bg.running) return;
     bg.running = true;
     bg.cancelled = false;
+    bg.paused = false;
+    bg.consecFails = 0;
+    bg.recentDone = [];
     bg.queue = BACKGROUND_ORDER.filter(function (n) { return state[n] !== 'loaded'; });
     bg.totalFiles = 0;
     bg.queue.forEach(function (n) { bg.totalFiles += (GROUPS[n] ? GROUPS[n].files.length : 0); });
     bg.doneFiles = 0;
     bg.startedAt = Date.now();
+    bg.lastDoneAt = bg.startedAt;
     bg.currentGroup = null;
     bg.currentFile = null;
     if (!bg.totalFiles) { bg.running = false; return; }
     chip();
     updateChip();
+    startWatchdog();
     stepBackground();
   }
   function stepBackground() {
-    if (bg.cancelled) { bg.running = false; hideChip(); return; }
+    if (bg.cancelled || bg.paused) { bg.running = false; stopWatchdog(); return; }
     var next = bg.queue.shift();
     if (!next) {
       bg.running = false;
+      stopWatchdog();
       hideChip();
       return;
     }
     scheduleIdle(function () {
-      if (bg.cancelled) { bg.running = false; hideChip(); return; }
-      loadGroup(next).catch(function (err) {
-        /* 1 nhóm lỗi không chặn các nhóm khác — ghi log rồi đi tiếp. */
-        console.error('[LazyLoader] nhóm ' + next + ' lỗi:', err);
+      if (bg.cancelled || bg.paused) { bg.running = false; stopWatchdog(); return; }
+      var sig = { aborted: false };
+      bg.signal = sig;
+      loadGroup(next, { signal: sig }).catch(function (err) {
+        /* 1 nhóm lỗi không chặn các nhóm khác — ghi log rồi đi tiếp.
+           Lỗi 'Đã dừng tải nền' là dừng có chủ ý (Hủy/tạm dừng), không log. */
+        if (err && String(err.message || '').indexOf('Đã dừng tải nền') !== 0) {
+          console.error('[LazyLoader] nhóm ' + next + ' lỗi:', err);
+        }
       }).then(function () {
         updateChip();
         stepBackground();
@@ -491,11 +688,13 @@
     });
   }
   function cancelBackground() {
-    /* Dừng sau nhóm đang nạp (script đang tải dở không hủy ngang được
-       an toàn — để nó chạy xong rồi dừng, các tính năng vẫn nạp được
-       khi bấm dùng). */
+    /* Dừng sau file đang tải (signal) — trước đây nhóm chạy tới hết mới
+       dừng. Tính năng vẫn nạp được khi bấm dùng (ensure không dùng signal). */
     bg.cancelled = true;
     bg.running = false;
+    bg.paused = false;
+    if (bg.signal) bg.signal.aborted = true;
+    stopWatchdog();
     hideChip();
     notify('info', 'Đã hủy tải nền', 'Các tính năng sẽ tự tải khi bạn bấm dùng.');
   }
@@ -523,6 +722,8 @@
     },
     startBackground: startBackground,
     cancelBackground: cancelBackground,
+    resumeBackground: resumeBackground,
+    isPaused: function () { return !!bg.paused; },
     _test: {
       GROUPS: GROUPS,
       FALLBACKS: FALLBACKS,
@@ -533,7 +734,15 @@
       urlFor: urlFor,
       loadScript: loadScript,
       scriptTimeoutMs: scriptTimeoutMs,
-      loadFileWithFallback: loadFileWithFallback
+      loadFileWithFallback: loadFileWithFallback,
+      stallMs: stallMs,
+      maxConsecFails: maxConsecFails,
+      watchdogMs: watchdogMs,
+      slowGapMs: slowGapMs,
+      maxEtaSec: maxEtaSec,
+      checkStall: checkStall,
+      autoPauseBackground: autoPauseBackground,
+      fmtDur: fmtDur
     }
   };
 
