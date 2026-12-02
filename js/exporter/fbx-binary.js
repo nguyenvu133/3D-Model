@@ -935,15 +935,20 @@
           var pbEntry = provided && provided[m.name] ? provided[m.name] : providedSingle;
           const pb = pbEntry ? pbEntry[s[0]] : null;
           if (!pb && (!tex || !tex.image)) return;
-          const key = m.id + '|' + s[0] + '|' + (tex ? (tex.uuid || '') : 'provided');
-          if (seen[key]) return;
-          seen[key] = 1;
+          /* [E1/E2 2026-12-02] Dedup theo MATERIAL (uuid) + slot, khong
+             theo mesh: mats co 1 entry/mesh nen nhieu mesh chung 1
+             material se nhung anh lap lai (vd 2 mesh chung material =
+             4 record thay vi 2). matIds gom tat ca material node dung
+             chung anh de noi OP cho tung cai o duoi. */
+          const matKey = (mt.uuid || ('name:' + m.name)) + '|' + s[0] + '|' + (tex ? (tex.uuid || '') : 'provided');
+          if (seen[matKey]) { seen[matKey].matIds.push(m.id); return; }
+          seen[matKey] = { matIds: [m.id] };
           let enc = null;
           if (pb && pb.b64) enc = { bytes: b64ToBytes(pb.b64), mime: pb.mime || 'image/jpeg', w: pb.w || 0, h: pb.h || 0, flipped: false };
           else enc = encodeTextureToBytes(tex, s[0], opts);
           if (!enc || !enc.bytes.length) return;
           texRecords.push({
-            matId: m.id, matName: m.name, propName: s[1], slot: s[0],
+            matId: m.id, matIds: seen[matKey].matIds, matName: m.name, propName: s[1], slot: s[0],
             bytes: enc.bytes, mime: enc.mime, w: enc.w, h: enc.h, flipped: enc.flipped, source: pb ? 'provided' : 'canvas'
           });
         });
@@ -981,7 +986,12 @@
           node('Properties70', [], [])
         ]));
         connections.push({ type: 'OO', child: vid, parent: tid });
-        connections.push({ type: 'OP', child: tid, parent: t.matId, prop: t.propName });
+        /* [E1/E2 2026-12-02] 1 anh dung chung cho nhieu material -> noi
+           OP toi tung material node (matIds); file cu chi noi toi
+           material dau tien. */
+        (t.matIds || [t.matId]).forEach(function (mid) {
+          connections.push({ type: 'OP', child: tid, parent: mid, prop: t.propName });
+        });
         texReport.push(t.matName + '.' + t.slot + ' → ' + t.propName + ' (' + t.mime + ' ' + t.w + 'x' + t.h + ', ' + Math.round(t.bytes.length / 1024) + 'KB' + (t.flipped ? ', flipped' : '') + (t.source === 'provided' ? ', from source' : '') + ')');
       });
     }

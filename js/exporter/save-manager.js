@@ -196,7 +196,10 @@
   function buildFileName(modelName, tag, ext) {
     const d = new Date();
     const stamp = U.pad2(d.getHours()) + U.pad2(d.getMinutes()) + U.pad2(d.getSeconds());
-    return sanitizeName(modelName) + '_' + tag + '_' + stamp + ext;
+    /* [B7 2026-12-02] Bo duoi file goc o cuoi ten (vd 'v9.glb' -> 'v9'):
+       sanitizeName xoa dau '.' nen ten ra 'v9glb_opt1mb_...'. */
+    var base = String(modelName || 'model').replace(/\.(glb|gltf|fbx|obj|stl|blend|zip|png|jpg|jpeg)$/i, '');
+    return sanitizeName(base) + '_' + tag + '_' + stamp + ext;
   }
 
   /* ============================================================
@@ -1346,13 +1349,15 @@ tỉ lệ.
     if (!root || !root.traverse) return 0;
     root.traverse(function (o) {
       if (!o.isMesh || !o.material) return;
-      var mats = Array.isArray(o.material) ? o.material : [o.material];
-      mats.forEach(function (m) {
-        if (!m || seen.indexOf(m) >= 0) return;
-        seen.push(m);
-        if (m.map) n++;
-        if (m.normalMap && !dropNormal) n++;
-      });
+      /* [E4 2026-12-02] Chi dem material[0]: writer (fbx-binary.js)
+         chi viet texture cho material dau tien cua moi mesh; dem het
+         material[] se doi record ma writer khong bao gio viet -> mesh
+         da-material luon bi guard loai (NULL, khong ra file). */
+      var m = Array.isArray(o.material) ? o.material[0] : o.material;
+      if (!m || seen.indexOf(m) >= 0) return;
+      seen.push(m);
+      if (m.map) n++;
+      if (m.normalMap && !dropNormal) n++;
     });
     return n;
   }
@@ -1622,7 +1627,9 @@ tỉ lệ.
             if (cancelFlag && cancelFlag.cancelled) return null;
             var clone = cloneModelForExport(root);
             return decimateCloneToBudgetAsync(clone, att.tris, att.err, function (f, msg) {
-              if (onProgress) onProgress(5 + (a / attempts.length) * 90 + 10 + f * 20, msg);
+              /* [B1 2026-12-02] Moi attempt chiem 18 diem (texture 10 +
+                 decimate 8): f*20 cu lam tong vuot 100% (107% o attempt 5). */
+              if (onProgress) onProgress(5 + (a / attempts.length) * 90 + 10 + f * 8, msg);
             }).then(function (dec) {
               if (cancelFlag && cancelFlag.cancelled) return null;
               var targetHeight = fileTargetHeight(clone); /* sau decimate — xem ghi chu o fileTargetHeight */
@@ -1665,6 +1672,10 @@ tỉ lệ.
         if (texLost > 0 && !lastOptError) lastOptError = 'Mọi mức tối ưu đều mất texture — không xuất file trắng.';
         return null;
       }
+      /* [B1 2026-12-02] Bao het 100% khi co ket qua: truoc day thanh
+         dung o 95% (attempt cuoi) roi overlay bien mat, khong bao gio
+         hien 100%. */
+      if (onProgress) onProgress(100, 'Xong');
       return {
         bytes: best.bytes, filename: buildFileName(modelName, target.suffix, '.fbx'),
         size: best.size, trisBefore: trisBefore, trisAfter: best.trisAfter,
@@ -1696,6 +1707,9 @@ tỉ lệ.
     var readyP = (MSE && MSE.waitMeshoptReady) ? MSE.waitMeshoptReady(5000) : Promise.resolve(false);
     var flow = Promise.all([waitForTextures(target, 8000), readyP]).then(function () {
       return SaveManager.optimizeRootUnder1MBAsync(target, modelName, optTarget.bytes, function (pct, msg) {
+        /* [B3 2026-12-02] Progress tre sau khi Huy khong duoc goi
+           updateLoading nua: no tu showLoading lai qua fallback. */
+        if (cancelFlag.cancelled) return;
         if (PixiStudio.Notifications && PixiStudio.Notifications.updateLoading) {
           PixiStudio.Notifications.updateLoading(pct, 'Tối ưu FBX ' + optTarget.label + ' (worker) — ' + msg);
         }
@@ -1713,6 +1727,9 @@ tỉ lệ.
       }
       return res;
     }).then(function (res) {
+      /* [B2 2026-12-02] Huy -> chi bao 'Da huy' o then truoc, khong roi
+         xuong nhanh loi 'Khong ghi duoc file FBX.' o duoi. */
+      if (cancelFlag.cancelled) return null;
       if (!res) {
         var texErr = (SaveManager._optimizeFBX && SaveManager._optimizeFBX.lastOptError) ? SaveManager._optimizeFBX.lastOptError() : null;
         bus.emit('notify', { type: 'error', title: 'Tối ưu FBX lỗi', message: texErr || 'Không ghi được file FBX.' });

@@ -273,7 +273,7 @@ input[type="checkbox"].check { accent-color: var(--primary); width: 14px; height
   position: fixed;
   min-width: 190px;
   max-width: min(360px, calc(100vw - 24px));   /* không tràn ra ngoài màn hình */
-  max-height: 340px;
+  max-height: min(70vh, 560px);   /* [B4 2026-12-02] truoc 340px co dinh: menu 15 muc (527px) bi cat, muc 'Muc toi uu FBX' nam duoi nep gap tren dien thoai */
   overflow-y: auto;
   background: #20202c;
   border: 1px solid #3d3d55;

@@ -336,13 +336,21 @@
       });
       /* mobile: select mức tối ưu không bấm trực tiếp trong menu → item cycle mức */
       if (isMobile && document.getElementById('opt-target-size')) {
-        items.push({ sep: true });
-        items.push({
+        var cycleItem = {
           label: 'Mức tối ưu FBX', hint: selText(), icon: 'wand', onClick: function () {
             cycleOptTarget();
             setTimeout(function () { openMenu(anchor); }, 30);
           }
+        };
+        /* [B4 2026-12-02] Dat ngay sau nut 'Toi uu FBX' thay vi cuoi
+           menu: menu dai 527px vuot max-height 340px nen muc nay nam
+           duoi nep gap, dien thoai gan nhu khong bam duoc. */
+        var fbxIdx = -1;
+        items.forEach(function (it, i) {
+          if (fbxIdx < 0 && it && it.label === 'Tối ưu FBX') fbxIdx = i;
         });
+        if (fbxIdx >= 0) items.splice(fbxIdx + 1, 0, cycleItem);
+        else { items.push({ sep: true }); items.push(cycleItem); }
       }
       if (items.length <= 1) return;
       var rect = anchor.getBoundingClientRect();

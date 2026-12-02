@@ -320,12 +320,14 @@
       var img = (tex.userData && tex.userData.originalImage) || tex.image;
       if (!img) return fallbackMainThread();
       if (typeof createImageBitmap !== 'function') return fallbackMainThread();
-      var bitmapP;
-      if (typeof ImageBitmap !== 'undefined' && img instanceof ImageBitmap) {
-        bitmapP = Promise.resolve(img);
-      } else {
-        bitmapP = createImageBitmap(img);
-      }
+      /* [N1 2026-12-02] LUON tao ban sao moi: neu img da la ImageBitmap
+         ma transfer chinh no thi postMessage detach + worker close()
+         se huy anh goc cua texture (width ve 0) -> moi attempt sau
+         deu downscale fail (DOWNSCALE_NULL) -> guard loai -> file ket
+         o attempt 1 (nv2: 1,15 MB, khong xuong duoi 1MB du attempt 2-5
+         nho hon). createImageBitmap(img) tren ImageBitmap tra ban sao
+         moi; transfer ban sao thi anh goc van song. */
+      var bitmapP = createImageBitmap(img);
       return bitmapP.then(function (bmp) {
         /* flipY PHẢI khớp đường sync downscaleTextureToBytes +
            writer encodeTextureToBytes: chỉ lật khi tex.flipY === false

@@ -106,6 +106,7 @@
        Export vẫn dùng originalImage full-res (GLBWriter ưu tiên userData.originalImage). */
     const limit = maxSize || 512;
     let optimized = 0;
+    let maxOrig = 0; /* [N4 2026-12-02] kich thuoc anh goc lon nhat that su de bao dung so */
     root.traverse(function (o) {
       if (!o.isMesh || !o.material) return;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -119,6 +120,7 @@
           if (!tex.userData) tex.userData = {};
           if (!tex.userData.originalImage) tex.userData.originalImage = tex.image;
           const srcW = tex.image.width, srcH = tex.image.height;
+          if (Math.max(srcW, srcH) > maxOrig) maxOrig = Math.max(srcW, srcH);
           const dstW = limit, dstH = Math.max(1, Math.round(srcH * limit / srcW));
           const canvas = document.createElement('canvas');
           canvas.width = dstW; canvas.height = dstH;
@@ -135,7 +137,7 @@
     if (optimized) {
       bus.emit('notify', {
         type: 'info', title: '🖼 Texture Safe Mode',
-        message: optimized + ' texture display ≤' + limit + 'px — fix IAB block. Export vẫn full-res 4096.',
+        message: optimized + ' texture display ≤' + limit + 'px — fix IAB block. Export vẫn dùng ảnh gốc' + (maxOrig ? ' (tối đa ' + maxOrig + 'px)' : '') + '.',
         duration: 5000
       });
     }

@@ -58,17 +58,47 @@
   };
 
   /* ---------- Loading overlay ---------- */
+  /* [B5 2026-12-02] ETA: showLoading ghi startedAt + chay interval 1s
+     cap nhat 'Da Xs · con ~Ys' (ETA = elapsed*(100-p)/p); duong sync
+     chi goi showLoading 1 lan nen interval la cach duy nhat de thoi
+     gian chay tiep tuc tick. Interval luon duoc xoa o hideLoading /
+     showLoading ke tiep. */
+  var loadingTimer = null;
+  function fmtDur(s) {
+    s = Math.max(0, Math.round(s));
+    return s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + String(s % 60).padStart(2, '0') + 's';
+  }
+  function renderEta() {
+    var etaEl = document.getElementById('task-loading-eta');
+    if (!etaEl || !loadingState || !loadingState.startedAt) return;
+    var elapsed = (Date.now() - loadingState.startedAt) / 1000;
+    var p = (typeof loadingState.progress === 'number') ? loadingState.progress : 0;
+    /* [N3 2026-12-02] Chi uoc tinh khi du du lieu (p>=10, da >=10s):
+       luc moi chay (5%, elapsed ~0s) ngoai suy tuyen tinh ra 'con ~0s'
+       hoac phong dai toi ~5 phut vi % dung yen trong giai doan
+       downscale texture cham. Truoc nguong thi chi hien thoi gian da chay. */
+    if (p >= 10 && elapsed >= 10) {
+      var remain = elapsed * (100 - p) / p;
+      etaEl.textContent = remain < 2 ? 'Đã ' + fmtDur(elapsed) + ' · sắp xong'
+        : 'Đã ' + fmtDur(elapsed) + ' · còn ~' + fmtDur(remain);
+    } else {
+      etaEl.textContent = 'Đã ' + fmtDur(elapsed);
+    }
+  }
   Notifications.showLoading = function (message, progress, indeterminate) {
     const el = document.getElementById('task-loading');
     if (!el) return;
-    loadingState = { message: message, progress: progress };
+    if (loadingTimer) { clearInterval(loadingTimer); loadingTimer = null; }
+    loadingState = { message: message, progress: progress, startedAt: Date.now() };
     el.classList.add('active');
     const title = document.getElementById('task-loading-title');
     if (title) title.textContent = message || 'Loading…';
     const pct = document.getElementById('task-loading-pct');
     const bar = document.getElementById('task-loading-bar');
-    if (pct) pct.textContent = progress !== undefined ? Math.round(progress) + '%' : '…';
-    if (bar) bar.style.width = (indeterminate ? 70 : (progress || 0)) + '%';
+    if (pct) pct.textContent = progress !== undefined ? Math.round(U.clamp(progress, 0, 100)) + '%' : '…';
+    if (bar) bar.style.width = (indeterminate ? 70 : U.clamp(progress || 0, 0, 100)) + '%';
+    renderEta();
+    loadingTimer = setInterval(renderEta, 1000);
   };
 
   Notifications.updateLoading = function (progress, message) {
@@ -77,14 +107,16 @@
     const bar = document.getElementById('task-loading-bar');
     const title = document.getElementById('task-loading-title');
     if (message && title) title.textContent = message;
-    if (pct) pct.textContent = Math.round(progress) + '%';
+    if (pct) pct.textContent = Math.round(U.clamp(progress, 0, 100)) + '%';
     if (bar) bar.style.width = U.clamp(progress, 0, 100) + '%';
     loadingState.progress = progress;
+    renderEta();
   };
 
   Notifications.hideLoading = function () {
     const el = document.getElementById('task-loading');
     if (el) el.classList.remove('active');
+    if (loadingTimer) { clearInterval(loadingTimer); loadingTimer = null; }
     loadingState = null;
   };
 
