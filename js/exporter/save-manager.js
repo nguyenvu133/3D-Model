@@ -877,7 +877,7 @@ tỉ lệ.
        máy yếu -> file mất màu). */
     var texP = extractGLBTextureBytes(arrayBuffer);
     return new Promise(function (resolve, reject) {
-      new THREE.GLTFLoader().parse(arrayBuffer, '', resolve, reject);
+      U.createGLTFLoader().parse(arrayBuffer, '', resolve, reject);
     }).then(function (gltf) {
       var model = (gltf && gltf.scene) || (gltf && gltf.scenes && gltf.scenes[0]);
       if (!model) throw new Error('File GLB không chứa scene nào.');
@@ -3350,11 +3350,10 @@ tỉ lệ.
     return new Promise(function (resolve) {
       if (!THREE.GLTFLoader) { resolve({ ok: false, message: 'GLTFLoader chưa sẵn sàng' }); return; }
       const url = URL.createObjectURL(blob);
-      const loader = new THREE.GLTFLoader();
       const strict = compatTarget !== 'web';
-      if (!strict && window.MeshoptDecoder && loader.setMeshoptDecoder) {
-        loader.setMeshoptDecoder(window.MeshoptDecoder);
-      }
+      /* strict (universal): KHÔNG decoder, giữ nguyên nghiêm ngặt như
+         Meshy/Tripo. web: loader chuẩn có Meshopt + Draco. */
+      const loader = strict ? new THREE.GLTFLoader() : U.createGLTFLoader();
       loader.load(url, function (gltf) {
         URL.revokeObjectURL(url);
         let tris = 0, meshes = 0;

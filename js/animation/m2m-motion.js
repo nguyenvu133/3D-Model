@@ -13,6 +13,7 @@
 (function () {
   'use strict';
   const bus = PixiStudio.bus;
+  const U = PixiStudio.Utils;
   const CATALOG_URL = 'assets/animations/mesh2motion/catalog.json';
 
   const Motion = {
@@ -121,9 +122,7 @@
   Motion.loadClip = function (url) {
     if (Motion._cache[url]) return Promise.resolve(Motion._cache[url]);
     return new Promise(function (resolve, reject) {
-      const loader = new THREE.GLTFLoader();
-      /* asset Mesh2Motion dùng EXT_meshopt_compression → phải gắn decoder trước khi load */
-      if (window.MeshoptDecoder && loader.setMeshoptDecoder) loader.setMeshoptDecoder(window.MeshoptDecoder);
+      const loader = U.createGLTFLoader(); /* gắn Meshopt + Draco (U.createGLTFLoader) trước khi load */
       loader.load(url, function (g) {
         const clip = (g.animations && g.animations[0]) || null;
         if (!clip) { reject(new Error('GLB không có animation')); return; }

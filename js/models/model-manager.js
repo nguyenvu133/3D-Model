@@ -82,13 +82,26 @@
   };
 
   /* ---------- LOADERS ---------- */
+  /* Dùng helper chung U.createGLTFLoader() — gắn cả Meshopt (cũ) + Draco
+     (mới, sửa 2026-12-03: file GLB nén KHR_draco_mesh_compression). */
   function createGLTFLoader() {
-    const loader = new THREE.GLTFLoader();
-    /* Meshopt decoder — kiemhiep.glb dùng EXT_meshopt_compression */
-    if (window.MeshoptDecoder && loader.setMeshoptDecoder) {
-      loader.setMeshoptDecoder(window.MeshoptDecoder);
-    }
-    return loader;
+    return U.createGLTFLoader();
+  }
+
+  /* Quét nhanh header JSON của GLB xem file có dùng nén Draco không — để
+     báo lỗi rõ ràng khi decode thất bại (không đoán từ object lỗi, vì
+     FileLoader/worker có khi chỉ trả ProgressEvent không có message). */
+  function glbUsesDraco(arrayBuffer) {
+    try {
+      if (!arrayBuffer || arrayBuffer.byteLength < 20) return false;
+      var dv = new DataView(arrayBuffer);
+      if (dv.getUint32(0, true) !== 0x46546C67) return false; /* 'glTF' */
+      var jsonLen = dv.getUint32(12, true);
+      if (dv.getUint32(16, true) !== 0x4E4F534A) return false; /* 'JSON' */
+      var json = JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(arrayBuffer, 20, jsonLen)));
+      var exts = (json.extensionsUsed || []).concat(json.extensionsRequired || []);
+      return exts.indexOf('KHR_draco_mesh_compression') >= 0;
+    } catch (e) { return false; }
   }
 
   function registerModel(object3D, opts) {
@@ -166,7 +179,18 @@
         }, function (err) {
           PixiStudio.Notifications.hideLoading();
           console.error('[ModelManager] GLB parse lỗi:', err);
-          reject(new Error('Parse GLB thất bại: ' + (err && err.message ? err.message : 'file lỗi hoặc dùng Draco compression chưa hỗ trợ')));
+          var detail = (err && (err.message || err.error)) || '';
+          if (typeof detail !== 'string') detail = '';
+          if (detail.indexOf('[object ') === 0) detail = '';
+          var msg;
+          if (detail.indexOf('No DRACOLoader') >= 0) {
+            msg = 'File dùng nén Draco nhưng DRACOLoader chưa load được (thiếu js/vendor/DRACOLoader.js). Tải lại trang, nếu vẫn lỗi thì kiểm tra mạng.';
+          } else if (glbUsesDraco(arrayBuffer)) {
+            msg = 'File dùng nén Draco nhưng giải nén thất bại' + (detail ? ' (' + detail + ')' : '') + '. Nếu đang mở studio bằng file trực tiếp (file://) hãy mở qua server.bat hoặc GitHub Pages; nếu vẫn lỗi thì file có thể hỏng — thử xuất lại không nén Draco.';
+          } else {
+            msg = 'Parse GLB thất bại: ' + (detail || 'file lỗi');
+          }
+          reject(new Error(msg));
         });
       } catch (err) {
         PixiStudio.Notifications.hideLoading();

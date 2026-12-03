@@ -962,21 +962,26 @@
 
 			return parser.getDependency( 'bufferView', bufferViewIndex ).then( function ( bufferView ) {
 
-				return new Promise( function ( resolve ) {
+				/* PATCH 2026-12-03 (Draco import): gọi decodeGeometry trực tiếp thay cho
+				   decodeDracoFile — bản gốc chỉ nhận callback thành công, lỗi decode
+				   (thiếu file decoder, dữ liệu hỏng) làm promise treo mãi không settle,
+				   overlay loading xoay vô hạn mà không báo lỗi. decodeGeometry trả
+				   promise nên lỗi reject về đúng onError của GLTFLoader. */
+				return dracoLoader.decodeGeometry( bufferView, {
+					attributeIDs: threeAttributeMap,
+					attributeTypes: attributeTypeMap,
+					useUniqueIDs: true
+				} ).then( function ( geometry ) {
 
-					dracoLoader.decodeDracoFile( bufferView, function ( geometry ) {
+					for ( const attributeName in geometry.attributes ) {
 
-						for ( const attributeName in geometry.attributes ) {
+						const attribute = geometry.attributes[ attributeName ];
+						const normalized = attributeNormalizedMap[ attributeName ];
+						if ( normalized !== undefined ) attribute.normalized = normalized;
 
-							const attribute = geometry.attributes[ attributeName ];
-							const normalized = attributeNormalizedMap[ attributeName ];
-							if ( normalized !== undefined ) attribute.normalized = normalized;
+					}
 
-						}
-
-						resolve( geometry );
-
-					}, threeAttributeMap, attributeTypeMap );
+					return geometry;
 
 				} );
 

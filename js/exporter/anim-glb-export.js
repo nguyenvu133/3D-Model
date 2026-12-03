@@ -431,7 +431,7 @@
         animations: [], skinnedMeshes: 0, meshes: 0, bones: 0, motion: null
       };
 
-      const loader = new THREE.GLTFLoader();
+      const loader = U.createGLTFLoader(); /* Meshopt + Draco (sửa 2026-12-03) */
       loader.parse(buffer.slice(0), '', function (gltf) {
         gltf.scene.traverse(function (o) {
           if (o.isSkinnedMesh) report.skinnedMeshes++;

@@ -13,6 +13,7 @@
 (function () {
   'use strict';
   const bus = PixiStudio.bus;
+  const U = PixiStudio.Utils;
   const RIG_JSON = function (rigId) { return 'assets/animations/mesh2motion/rigs/' + rigId + '.json'; };
 
   /* Họ nhân vật: rig nào thuộc họ nào + nhãn hiển thị + chuỗi cột sống để tính trục thân */
@@ -55,8 +56,7 @@
     if (Creature._skeletonCache[rigId]) return Promise.resolve(Creature._skeletonCache[rigId]);
     const url = 'assets/animations/mesh2motion/' + rigId + '/skeleton.glb';
     return new Promise(function (resolve, reject) {
-      const loader = new THREE.GLTFLoader();
-      if (window.MeshoptDecoder && loader.setMeshoptDecoder) loader.setMeshoptDecoder(window.MeshoptDecoder);
+      const loader = U.createGLTFLoader(); /* Meshopt + Draco (sửa 2026-12-03) */
       loader.load(url, function (g) {
         Creature._skeletonCache[rigId] = g.scene;
         resolve(g.scene);

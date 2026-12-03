@@ -314,8 +314,7 @@
 
   Page.loadModelBuffer = function (buf, name, size) {
     return new Promise(function (resolve, reject) {
-      const loader = new THREE.GLTFLoader();
-      if (window.MeshoptDecoder && loader.setMeshoptDecoder) loader.setMeshoptDecoder(window.MeshoptDecoder);
+      const loader = U.createGLTFLoader(); /* Meshopt + Draco (sửa 2026-12-03) */
       loader.parse(buf, '', function (gltf) {
         const scene = gltf.scene || (gltf.scenes && gltf.scenes[0]);
         if (!scene) { reject(new Error('GLB không có scene')); return; }
@@ -614,8 +613,7 @@
   Page.importAnimationFile = function (file) {
     return U.readFileAsArrayBuffer(file).then(function (buf) {
       return new Promise(function (resolve, reject) {
-        const loader = new THREE.GLTFLoader();
-        if (window.MeshoptDecoder && loader.setMeshoptDecoder) loader.setMeshoptDecoder(window.MeshoptDecoder);
+        const loader = U.createGLTFLoader(); /* Meshopt + Draco (sửa 2026-12-03) */
         loader.parse(buf, '', function (g) {
           const clips = g.animations || [];
           if (!clips.length) { reject(new Error('File không có animation')); return; }

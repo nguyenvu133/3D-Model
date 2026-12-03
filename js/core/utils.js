@@ -310,6 +310,53 @@
     });
   };
 
+  /* ---------- GLTFLoader + Draco/Meshopt decoders ----------
+     File GLB nén KHR_draco_mesh_compression (vd model.glb của user) cần
+     DRACOLoader — nếu không GLTFLoader ném 'No DRACOLoader instance provided'.
+     Decoder MẶC ĐỊNH là bản JS-only (js/vendor/draco/draco_decoder.js, text
+     thuần → đẩy được qua connector). Bản wasm nhanh hơn nhưng file .wasm là
+     nhị phân, KHÔNG có trong repo — user upload draco_decoder.wasm qua web UI
+     GitHub thì probe HEAD ở dưới thấy file và lần import sau tự dùng wasm.
+     Import KHÔNG bao giờ chết chỉ vì thiếu wasm. */
+  U.DRACO_DECODER_PATH = 'js/vendor/draco/';
+  U._dracoWasmProbe = null;      // Promise<boolean> — có draco_decoder.wasm không
+  U._dracoWasmAvailable = false; // true khi probe thấy cả .wasm + wrapper
+  U.probeDracoWasm = function () {
+    if (U._dracoWasmProbe) return U._dracoWasmProbe;
+    U._dracoWasmProbe = Promise.resolve().then(function () {
+      if (typeof fetch !== 'function') return false;
+      var base = U.DRACO_DECODER_PATH;
+      return Promise.all([
+        fetch(base + 'draco_decoder.wasm', { method: 'HEAD', cache: 'no-store' }).then(function (r) { return r.ok; }).catch(function () { return false; }),
+        fetch(base + 'draco_wasm_wrapper.js', { method: 'HEAD', cache: 'no-store' }).then(function (r) { return r.ok; }).catch(function () { return false; })
+      ]).then(function (rs) { return rs[0] && rs[1]; });
+    }).then(function (ok) { U._dracoWasmAvailable = !!ok; return U._dracoWasmAvailable; });
+    return U._dracoWasmProbe;
+  };
+  /* Chạy probe ngay khi utils load — import thường xảy ra sau boot nên cờ
+     kịp set. Trên file:// fetch bị chặn → catch → false, vẫn dùng JS. */
+  if (typeof document !== 'undefined') { try { U.probeDracoWasm(); } catch (e) {} }
+
+  /* Loader GLB chuẩn cho mọi đường import file user gửi: gắn Meshopt
+     (kiểu cũ, giữ nguyên) + Draco (mới). Trả loader trần nếu thiếu
+     THREE/GLTFLoader/DRACOLoader (vd script chưa load) — caller vẫn phải
+     kiểm tra lỗi parse như cũ. */
+  U.createGLTFLoader = function () {
+    var loader = new THREE.GLTFLoader();
+    if (window.MeshoptDecoder && loader.setMeshoptDecoder) {
+      loader.setMeshoptDecoder(window.MeshoptDecoder);
+    }
+    if (typeof THREE.DRACOLoader !== 'undefined' && loader.setDRACOLoader) {
+      var draco = new THREE.DRACOLoader();
+      draco.setDecoderPath(U.DRACO_DECODER_PATH);
+      /* wasm chỉ khi probe thấy đủ file; mặc định JS-only (chậm hơn nhưng
+         luôn chạy được, không phụ thuộc file .wasm nhị phân). */
+      if (!U._dracoWasmAvailable) draco.setDecoderConfig({ type: 'js' });
+      loader.setDRACOLoader(draco);
+    }
+    return loader;
+  };
+
   /* ---------- Toast/format shortcuts đăng ký sau (notifications) ---------- */
 
   /* Export namespace */
