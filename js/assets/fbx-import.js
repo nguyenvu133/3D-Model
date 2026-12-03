@@ -716,6 +716,10 @@
         } catch (e) {
           throw FbxImport.mapParseError(e);
         }
+        /* VÒNG 2 (đường 1): stash polygonSizes FBX vào geometry để nút
+           "Giảm Retopology" seed lại quad gốc — có guard, lỗi parse/
+           stash không được chặn import (fallback đường gộp cũ). */
+        try { var R1 = window.PixiStudio && PixiStudio.Retopology; if (R1 && R1.attachFBXPolygons) R1.attachFBXPolygons(object, buf); } catch (e) {}
         if (!object) throw new FbxImportError('EMPTY_SCENE', 'FBX parse xong nhưng không có object.', 'File có thể chỉ chứa animation — import cùng file mesh.');
         prog('post', 70, 'Đang kiểm tra skeleton / skin / morph / texture…');
         return tick();

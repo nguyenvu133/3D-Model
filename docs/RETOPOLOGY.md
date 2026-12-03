@@ -1,8 +1,8 @@
 # Giảm Retopology kiểu Tripo — nút "Giảm Retopology"
 
-Ngày: 2026-12-03 (cập nhật sau kiểm chứng jsdom + trình duyệt thật
+Ngày: 2026-12-03 (cập nhật vòng 2 sau kiểm chứng jsdom + trình duyệt thật
 cùng ngày). Module: `js/mesh/retopology.js` (namespace
-`PixiStudio.Retopology`). Nút topbar `#btn-retopology` cạnh nút
+`PixiStudio.Retopology`, **2.016 dòng** — vòng 1: 1.259 dòng). Nút topbar `#btn-retopology` cạnh nút
 "Tối ưu FBX", kèm ô `#retopo-target-quads` (số quad mục tiêu,
 500–50.000, **để trống → tự gợi ý ~1/2 số face**, vd file Tripo
 gợi ý 9.500 quads) và `#retopo-surface-type` (Hữu cơ /
@@ -71,7 +71,8 @@ Phân tích đầy đủ: `~/workspace/.shot-retopo/analysis/ANALYSIS.md`.
 ## 3. Nút này làm gì (pipeline trong trình duyệt)
 
 QuadriFlow / Instant Meshes **không chạy native trong trình duyệt**
-(không có bản WASM chính thức), nên pipeline là xấp xỉ 2 giai đoạn:
+(không có bản WASM chính thức), nên pipeline là xấp xỉ 2 giai đoạn
+(vòng 2 bổ sung seed quad gốc + collapse giữ quad — xem §3b):
 
 1. **Clone** model đang load (`SaveManager.cloneModelForExport` —
    giữ skeleton/skin). Không bao giờ sửa geometry trong scene ở
@@ -104,6 +105,50 @@ QuadriFlow / Instant Meshes **không chạy native trong trình duyệt**
    "Áp dụng vào scene" (đổi geometry, giữ backup 1 cấp để "Khôi
    phục bản gốc") hoặc "Tải GLB".
 
+### 3b. Vòng 2 — seed quad gốc FBX + V1b + collapse giữ quad
+
+- **Seed quad gốc (đường 1):** lúc import FBX, `attachFBXPolygons`
+  (gọi có guard ở `js/assets/fbx-import.js` và
+  `js/models/model-manager.js`, ngay sau `FBXLoader().parse`) stash
+  `polygonSizes` + version FBX vào `geometry.userData` (parser đọc
+  header 64-bit nên FBX ≥7500 cũng được — đã kiểm file 7500 thật).
+  Lúc retopo, các cặp tam giác fan của quad gốc còn sống sót sau
+  decimate được **seed trước lượt greedy** (đường chéo gốc a–c,
+  dihedral ≤45° mặc định, chỉnh qua `seedMaxAngleDeg`). Seed không
+  cạnh tranh tam giác với greedy vì mỗi polygon chỉ cho 1 cặp.
+  Modal báo `seed X/Y` (X = seed thành công, Y = tổng quad gốc).
+  GLB không có polygon gốc → fallback đường gộp cũ.
+- **V1b (đường 2+3):** chấm ứng viên gộp = `dot + 1,0×(r−1)` với
+  `r` = độ dài cạnh chung / trung bình 4 cạnh ngoài (ưu tiên cạnh
+  chung dài — đường chéo quad gốc dài hơn cạnh giữa 2 quad).
+  Mặc định `mergeScore: 'dot'` = hành vi vòng 1; pipeline vòng 2
+  dùng `'v1b'`.
+- **Pipeline vòng 2 mỗi mesh:** meshopt tới `T_mid = 1,2× targetTris`
+  → gộp giữa V1b (ngưỡng theo loại bề mặt + seed) → **collapse chỉ
+  cạnh của tris chưa gộp** (cap 2,5× cạnh trung vị + cổng pháp tuyến
+  60°; mỗi collapse −2 tris, 0 quad mất) → gộp cuối V1b 45°/aspect 6.
+  Lượt **finish chỉ chạy khi tris còn > 1,10× target**, cap 3× trung
+  vị — đo thật cho thấy finish 6× tăng lệch max 6,15 → 13,29 mm mà
+  tỉ lệ quad gần như không tăng (xem REPORT vòng 2).
+- **Bug `jointTri` đã sửa:** vòng 1 tính "tam giác vùng khớp" trên
+  geometry gốc rồi dùng chỉ số đó sau decimate (lệch chỉ số) — vòng 2
+  tính lại `jointMasks` trên geometry hiện tại sau MỖI lần decimate /
+  collapse. Seed vẫn dùng `jointTri` gốc (đúng vì weld giữ thứ tự
+  tam giác).
+- **Bug wrapper meshopt đã sửa** (`js/vendor/meshopt_simplifier.js:142`,
+  đúng 1 dòng): `vertex_positions.length` làm `vertex_count` (gấp 3×,
+  không chia stride) → WASM đọc heap cũ, decimate sau lần đầu trong
+  1 phiên có thể sai. Vá `length / stride` (khớp binding upstream
+  meshoptimizer 0.25) thì decimate cùng input cho output giống hệt
+  nhau. Wrapper này dùng chung cho cả nút Tối ưu FBX <1MB — đã hồi
+  quy: optimizer vendored cho file **byte-identical** với bản
+  stub npm (998.540 B, attempt 1, 46.917 → 15.989 tris).
+- **Bug export đã sửa trong lúc kiểm trình duyệt:** `attachFBXPolygons`
+  ban đầu chỉ có trong `Retopology._test`, hook import gọi
+  `R.attachFBXPolygons` nên undefined → seed im lặng mất (trình duyệt
+  ra 63,8% thay vì 65,0%). Đã expose public
+  `Retopology.attachFBXPolygons`; harness có check hồi quy cho việc này.
+
 Loading bar có %, bước, ETA, nút Hủy (`WorkerBridge.runWithProgress`,
 như nút Tối ưu FBX). Hủy giữa chừng thì bỏ bản clone, scene không đổi.
 
@@ -119,14 +164,18 @@ như nút Tối ưu FBX). Hủy giữa chừng thì bỏ bản clone, scene khô
 
 ## 5. Giới hạn — nói thật
 
-- **Tỉ lệ quad phụ thuộc mật độ target** (đo thật, xem §6): target
-  ≈ số face gốc → 63,7% quad (quad-dominant); target = 1/2 số face
-  → 42,2% (decimate phá cấu trúc quad gốc, gộp chỉ hồi được một
-  phần); file rigged thấp hơn mesh-only cùng target (36,8% vs
-  42,2%) vì tam giác vùng khớp không được gộp, phần còn lại phải
-  decimate mạnh hơn (lệch max 21,5 mm vs 5,3 mm) — đánh đổi có chủ
-  ý để giữ biến dạng khớp. Nút báo cảnh báo khi tỉ lệ <50% và gợi ý
-  tăng target.
+- **Tỉ lệ quad phụ thuộc mật độ target** (đo thật vòng 2, xem §6):
+  target ≈ số face gốc → 83,3% quad; target = 1/2 số face → **65,0%**
+  (vòng 1: 42,2%); file rigged thấp hơn mesh-only cùng target
+  (56,5% vs 65,0% ở 5.000) vì tam giác vùng khớp không được gộp, phần
+  còn lại phải decimate mạnh hơn (lệch max 6,59 mm vs 6,15 mm) — đánh
+  đổi có chủ ý để giữ biến dạng khớp. Nút báo cảnh báo khi tỉ lệ <50%
+  và gợi ý tăng target.
+- **Seed chỉ hồi được một phần quad gốc:** ở target 5.000, seed
+  2.196/9.059 quad gốc (24%) — decimate đã phá phần lớn quad gốc
+  trước khi seed; ở 9.500, seed 8.514/9.059 (94%). Gộp cuối V1b
+  45°/6 hồi thêm, nhưng trần merge-only ≈ 83,3% vẫn dưới 89,6%
+  của Tripo native (xem §6).
 - **Gộp greedy không phân biệt được đường chéo quad gốc với cạnh
   giữa 2 quad gốc** (đo ground truth từ `PolygonVertexIndex` của
   file FBX: chỉ **54,2% quad gốc** được khôi phục đúng, **34% quad
@@ -136,10 +185,9 @@ như nút Tối ưu FBX). Hủy giữa chừng thì bỏ bản clone, scene khô
   đúng edge flow. Quad gộp vẫn hợp lệ về hình học (lồi, phẳng
   trong ngưỡng) nên dùng được, nhưng đừng mong edge flow giống
   Tripo.
-- Nới ngưỡng gộp (dihedral 45° + aspect 6) chỉ tăng tỉ lệ thêm
-  ~5–11 điểm mà quad cong hơn (gập trung bình 9,0° → 10,6°) nên
-  giữ mặc định Hữu cơ 30° / aspect 4 (chất lượng trước, gần độ
-  phẳng quad Tripo hơn).
+- **Finish pass là đánh đổi xấu:** collapse thêm tới 6× cạnh trung vị
+  chỉ tăng tỉ lệ ~1 điểm mà lệch max tăng 6,15 → 13,29 mm. Vì vậy
+  finish chỉ chạy khi tris còn >1,10× target, cap 3×.
 - **Quad gộp là quad hình học**, không có edge loop theo khớp như
   Tripo/QuadriFlow nên biến dạng khi rig/animation sẽ kém hơn
   retopo native. Đây là giới hạn của phương pháp, không phải bug.
@@ -165,23 +213,37 @@ như nút Tối ưu FBX). Hủy giữa chừng thì bỏ bản clone, scene khô
   (cần key + credits + upload file lên server họ) — cần user duyệt
   riêng, không làm trong vòng này.
 
-## 6. Kiểm chứng (số đo thật, 2026-12-03)
+## 6. Kiểm chứng (số đo thật, 2026-12-03 — vòng 2)
 
-Xem `~/workspace/.shot-retopo/REPORT.md` (harness jsdom **41/41
-PASS** + trình duyệt thật **21/21 PASS**, số đo trước/sau trên cả
-2 file Tripo + 1 file tam giác dày). Tóm tắt:
+Xem `~/workspace/.shot-retopo2/REPORT.md` (harness jsdom **84/84
+PASS** + trình duyệt thật **23/23 PASS**, số đo trước/sau trên cả
+2 file Tripo + 1 file tam giác dày + 1 file FBX 7500). Tóm tắt
+(vòng 1 trong ngoặc để so sánh):
 
-| File / target | Tris trước → sau | Quads | Tỉ lệ quad | Lệch max | Thời gian |
-|---|---|---|---|---|---|
-| tripo_convert, target 5.000 (Hữu cơ) | 19.168 → 10.000 | 2.966 | 42,2% | 5,30 mm | jsdom 2,0 s / trình duyệt 12,1 s |
-| tripo_convert, target 10.000 (chỉ gộp) | 19.168 → 19.168 | 7.456 | 63,7% | 0,000 mm | — |
-| tripo_convert, target 5.000 (Cứng) | 19.168 → 10.000 | 2.002 | 25,0% | — | — |
-| tripo_rigging (65 xương), target 5.000 | 19.168 → 10.000 | 2.692 | 36,8% | 21,46 mm | jsdom 1,8 s |
-| kiem hiep.glb (1,9M tris), target 25.000 | 1.897.430 → 50.000 | 15.183 | 43,6% | 1,07 mm | jsdom 34–61 s |
+| File / target | Tris trước → sau | Quads | Tỉ lệ quad | Lệch max | Seed | Thời gian |
+|---|---|---|---|---|---|---|
+| tripo_convert, target 5.000 (Hữu cơ) | 19.168 → 10.594 | 4.175 | **65,0%** (42,2%) | 6,15 mm | 2.196/9.059 | jsdom ~2 s / trình duyệt 3,4 s |
+| tripo_convert, target 9.500 (Hữu cơ) | 19.168 → 19.000 | 8.633 | **83,3%** (63,3%) | 1,26 mm | 8.514/9.059 | — |
+| tripo_convert, target 10.000 (chỉ gộp) | 19.168 → 19.168 | 8.682 | **82,8%** (63,7%) | 0,000 mm | — | — |
+| tripo_convert, target 5.000 (Cứng) | 19.168 → 10.000 | 3.562 | 55,3% | — | — | — |
+| tripo_rigging (65 xương), target 5.000 | 19.168 → ~10.500 | 3.802 | **56,5%** (40,9%*) | 6,59 mm | 2.071/9.059 | jsdom ~2 s |
+| tripo_rigging (65 xương), target 9.500 | 19.168 → 19.000 | 8.192 | **75,8%** (57,5%*) | 1,00 mm | 8.088/9.059 | — |
+| kiem hiep.glb (1,9M tris), target 25.000 | 1.897.430 → 49.972 | 18.899 | **60,8%** (43,6%) | 1,93 mm | GLB fallback (0) | jsdom ~18 s |
+| lenhhosungv2f.fbx (FBX 7500, toàn tris), target 5.000 | 16.000 → 9.999 | 3.571 | 55,6% | 12,94 mm | 0/0 (đúng — file không có quad) | — |
+
+\* Số vòng 1 của rigging đã hiệu chỉnh lại (bản gốc bị nhiễm bug
+wrapper meshopt).
 
 Giữ nguyên trong mọi ca: UV (count khớp + trong [0,1]), skin
-weights (tổng ≈ 1, sai số max 4,5×10⁻⁸), đủ 65 xương, model gốc
+weights (tổng ≈ 1), đủ 65 xương trên file rigging, model gốc
 trong scene không đổi (chạy trên clone; Áp dụng/Khôi phục đã kiểm
-bằng chuột thật trên trình duyệt). Trình duyệt chạy chậm hơn jsdom
-~6× (12,1 s vs 2,0 s) — chưa rõ nguyên nhân chính xác, cần profile
-thêm (đã loại trừ `measureLandmarks`: chỉ 100 ms).
+bằng chuột thật trên trình duyệt). Trình duyệt chạy ~3,4 s cho
+target 5.000 (vòng 1: 12,1 s — nhanh hơn vì meshopt đã vá).
+
+**Khoảng cách còn lại tới Tripo native 89,6% (nói thật):** ở
+target 5.000 còn thiếu **24,6 điểm** (65,0% vs 89,6%); ở 9.500
+còn thiếu **6,3 điểm** (83,3%); trần merge-only ≈ 83,3%. Muốn
+bằng Tripo native thì cần remesh theo field toàn cục
+(QuadriFlow/Instant Meshes WASM) hoặc gọi Tripo API — cả hai đều
+là vòng riêng, không làm trong vòng này (xem nghiên cứu
+`~/workspace/.shot-retopo2/research/EVAL-WASM-TRIPO-API.md`).

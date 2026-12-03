@@ -282,6 +282,10 @@
         reject(new Error('Parse FBX thất bại: ' + (err && err.message ? err.message : 'file lỗi')));
         return;
       }
+      /* VÒNG 2 (đường 1): stash polygonSizes FBX vào geometry để nút
+         "Giảm Retopology" seed lại quad gốc — có guard, lỗi parse/
+         stash không được chặn import (fallback đường gộp cũ). */
+      try { var R1 = window.PixiStudio && PixiStudio.Retopology; if (R1 && R1.attachFBXPolygons) R1.attachFBXPolygons(object, arrayBuffer); } catch (e) {}
       PixiStudio.Notifications.hideLoading();
       if (!object) { reject(new Error('FBX không chứa object')); return; }
       Manager.normalize(object);

@@ -28,18 +28,26 @@
  *   1. Clone model đang load (SaveManager.cloneModelForExport —
  *      giữ skeleton/skin; fallback: clone tay + rebind skeleton).
  *      KHÔNG BAO GIỜ sửa geometry trong scene ở bước này.
- *   2. Weld → meshopt simplify về targetTris = 2 × targetQuads
+ *   2. Weld → meshopt simplify về T_mid = 1,2 × targetTris
  *      (ArpDecimate.decimateGeometry: bảo vệ vùng khớp, sai số leo
  *      thang ×1/×2/×4 tới khi đạt target). Meshopt chỉ đổi index
  *      nên attribute theo đỉnh (UV/normal/skin) giữ nguyên giá trị.
- *   3. Gộp triangle→quad (greedy, flattest-first): cặp tam giác
- *      chung cạnh thành quad khi (a) góc dihedral nhỏ (Hữu cơ ≤30°,
- *      Cứng ≤12°), (b) quad lồi, (c) tỉ lệ cạnh ≤4, (d) không vượt
- *      valence 6, (e) không gộp qua vùng khớp đã bảo vệ. Weld key
- *      gồm đủ attribute (position+normal+UV+skin) nên quad gộp
- *      KHÔNG BAO GIỜ vượt UV seam hay cạnh sắc — seam đã tách đỉnh
- *      từ bước weld. Quad gộp là quad HÌNH HỌC (không có edge loop
- *      theo khớp như Tripo/QuadriFlow) — nói rõ ở báo cáo + docs.
+ *      Vòng 2: vá 1 dòng wrapper meshopt (vertex_count gấp 3×) —
+ *      xem js/vendor/meshopt_simplifier.js.
+ *   3. Gộp triangle→quad (greedy): cặp tam giác chung cạnh thành
+ *      quad khi (a) góc dihedral nhỏ (Hữu cơ ≤30°, Cứng ≤12°),
+ *      (b) quad lồi, (c) tỉ lệ cạnh ≤4, (d) không vượt valence 6,
+ *      (e) không gộp qua vùng khớp đã bảo vệ. Vòng 2 chấm điểm V1b
+ *      (dot + (r−1), r = cạnh chung / TB cạnh ngoài — đường chéo
+ *      quad gốc dài ~√2× cạnh bên) thay vì phẳng-nhất thuần; quad
+ *      gốc FBX (nếu có, xem § đường 1) được seed TRƯỚC lượt greedy.
+ *      Sau gộp giữa: collapse cạnh của tris CHƯA gộp tới targetTris
+ *      (mỗi collapse −2 tris, 0 quad mất; cap 2,5× cạnh trung vị +
+ *      cổng pháp tuyến 60°), rồi gộp cuối nới 45°/tỉ lệ 6.
+ *      Weld key gồm đủ attribute (position+normal+UV+skin) nên quad
+ *      gộp KHÔNG BAO GIỜ vượt UV seam hay cạnh sắc — seam đã tách
+ *      đỉnh từ bước weld. Quad gộp là quad HÌNH HỌC (không có edge
+ *      loop theo khớp như Tripo/QuadriFlow) — nói rõ ở báo cáo + docs.
  *   4. Đo thật: tỉ lệ quad, độ lệch bề mặt (mm, lấy mẫu có seed),
  *      UV còn nguyên không, skin weights + số xương còn đủ không.
  *   5. Kết quả là bản CLONE: báo cáo trước/sau trong modal, nút
@@ -307,6 +315,268 @@
     return g;
   }
 
+  /* ---------------- ĐƯỜNG 1 (vòng 2): quad gốc từ FBX ----------------
+     FBXLoader triangulate mọi polygon (fan) nên quad gốc mất ngay lúc
+     import. File FBX binary vẫn giữ chúng trong Geometry/
+     PolygonVertexIndex. parseFBXPolygons trích polygonSizes theo thứ
+     tự file; attachFBXPolygons (gọi ở điểm import FBX, khi còn
+     ArrayBuffer) stash sizes vào geometry.userData.fbxPolySizes.
+     retopologize dùng sizes để dựng lại cặp tam giác của từng quad
+     gốc trên lưới đã weld, tag đỉnh bằng _retopoPid để nhận diện lại
+     sau decimate, rồi seed các quad còn sống sót vào mergeQuads
+     TRƯỚC lượt greedy (quad gốc không cạnh tranh tam giác với nhau).
+     GLB không có polygon (glTF chỉ có tam giác) → không có sizes →
+     rơi về đường gộp cũ, không đổi hành vi. FBX ASCII / FBX <7500
+     dùng header 64-bit từ 7500 trở lên; parse lỗi → null → fallback. */
+  var RETOPO_PID_ATTR = '_retopoPid';
+
+  function getFflate() {
+    if (typeof window !== 'undefined' && window.fflate) return window.fflate;
+    if (typeof globalThis !== 'undefined' && globalThis.fflate) return globalThis.fflate;
+    if (typeof fflate !== 'undefined') return fflate;
+    return null;
+  }
+
+  /* Parser tối thiểu FBX binary: chỉ lấy PolygonVertexIndex (+ số
+     đỉnh Vertices để kiểm) của từng node Geometry, theo thứ tự file.
+     Trả { version, geometries: [{ polygonSizes, polygons,
+     vertexCount }] } hoặc null (không phải FBX binary / lỗi). */
+  function parseFBXPolygons(input) {
+    try {
+      var bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+      if (bytes.length < 27) return null;
+      var magic = '';
+      for (var mi = 0; mi < 23; mi++) magic += String.fromCharCode(bytes[mi]);
+      if (magic.indexOf('Kaydara FBX Binary') !== 0) return null;
+      var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      var version = view.getUint32(23, true);
+      var headerSize = version >= 7500 ? 25 : 13;
+      var is64 = headerSize === 25;
+      var ff = getFflate();
+      var geometries = [];
+      function u32(p) { return view.getUint32(p, true); }
+      function u64(p) { return view.getUint32(p, true) + view.getUint32(p + 4, true) * 4294967296; }
+      function readNode(start) {
+        var end = is64 ? u64(start) : u32(start);
+        var numProps = is64 ? u64(start + 8) : u32(start + 4);
+        var nameLen = bytes[start + (is64 ? 24 : 12)];
+        var p0 = start + (is64 ? 25 : 13);
+        var name = '';
+        for (var ni = 0; ni < nameLen; ni++) name += String.fromCharCode(bytes[p0 + ni]);
+        var p = p0 + nameLen;
+        var props = [];
+        for (var i = 0; i < numProps; i++) {
+          var type = String.fromCharCode(bytes[p]); p++;
+          if (type === 'i' || type === 'f' || type === 'd' || type === 'l' || type === 'c') {
+            var arrLen = u32(p); p += 4;
+            var enc = u32(p); p += 4;
+            var compLen = u32(p); p += 4;
+            var data = bytes.subarray(p, p + compLen);
+            if (enc === 1) {
+              if (!ff || !ff.unzlibSync) return null;
+              data = ff.unzlibSync(data);
+            }
+            p += compLen;
+            /* Copy sang buffer mới, căn 0: subarray/giải nén có byteOffset
+               tùy ý → new Float64Array(buffer, offset) throw khi offset
+               không chia hết cho 8. */
+            if (data.byteOffset !== 0) data = new Uint8Array(data);
+            if (type === 'i') props.push({ type: type, arr: new Int32Array(data.buffer, data.byteOffset, arrLen) });
+            else if (type === 'f') props.push({ type: type, arr: new Float32Array(data.buffer, data.byteOffset, arrLen) });
+            else if (type === 'd') props.push({ type: type, arr: new Float64Array(data.buffer, data.byteOffset, arrLen) });
+            else props.push({ type: type, arrLen: arrLen });
+          } else if (type === 'I') { props.push({ type: type, val: view.getInt32(p, true) }); p += 4; }
+          else if (type === 'L') { props.push({ type: type }); p += 8; }
+          else if (type === 'D') { props.push({ type: type }); p += 8; }
+          else if (type === 'F') { props.push({ type: type }); p += 4; }
+          else if (type === 'Y') { props.push({ type: type }); p += 2; }
+          else if (type === 'C' || type === 'b') { props.push({ type: type }); p += 1; }
+          else if (type === 'S') { var l = u32(p); p += 4; props.push({ type: type }); p += l; }
+          else if (type === 'R') { var rl = u32(p); p += 4 + rl; props.push({ type: type, len: rl }); }
+          else return null;
+        }
+        var children = [];
+        while (p < end) {
+          if (end - p < headerSize) break;
+          var allZero = true;
+          for (var k = 0; k < headerSize; k++) if (bytes[p + k] !== 0) { allZero = false; break; }
+          if (allZero) { p = end; break; }
+          var child = readNode(p);
+          if (!child) return null;
+          children.push(child);
+          if (!child.end || child.end <= p) break;
+          p = child.end;
+        }
+        return { end: end, name: name, props: props, children: children };
+      }
+      function walk(n) {
+        if (n.name === 'Geometry') {
+          var poly = null, verts = 0;
+          for (var c = 0; c < n.children.length; c++) {
+            var ch = n.children[c];
+            if (ch.name === 'PolygonVertexIndex' && ch.props[0] && ch.props[0].arr) poly = ch.props[0].arr;
+            if (ch.name === 'Vertices' && ch.props[0] && ch.props[0].arr) verts = ch.props[0].arr.length / 3;
+          }
+          if (poly) {
+            var sizes = [], polygons = [];
+            var run = [], runLen = 0;
+            for (var i = 0; i < poly.length; i++) {
+              var v = poly[i];
+              if (v < 0) { run.push(v ^ -1); runLen++; sizes.push(runLen); polygons.push(run); run = []; runLen = 0; }
+              else { run.push(v); runLen++; }
+            }
+            geometries.push({ polygonSizes: sizes, polygons: polygons, vertexCount: verts });
+          }
+        }
+        for (var j = 0; j < n.children.length; j++) walk(n.children[j]);
+      }
+      var off = 27;
+      while (off < bytes.length - headerSize) {
+        var az = true;
+        for (var k2 = 0; k2 < headerSize; k2++) if (bytes[off + k2] !== 0) { az = false; break; }
+        if (az) break;
+        var node = readNode(off);
+        if (!node || !node.end || node.end <= off) break;
+        walk(node);
+        off = node.end;
+      }
+      return { version: version, geometries: geometries };
+    } catch (e) { return null; }
+  }
+
+  /* Gọi ở điểm import FBX (fbx-import.js / model-manager.js, khi còn
+     ArrayBuffer, ngay sau FBXLoader.parse): stash polygonSizes vào
+     từng geometry theo thứ tự file. Chỉ stash khi Σ(size−2) khớp đúng
+     số tam giác FBXLoader load được cho mesh đó (sai thứ tự / sai
+     file → bỏ qua, fallback đường cũ). Trả số geometry đã stash. */
+  function attachFBXPolygons(object, arrayBuffer) {
+    try {
+      var parsed = parseFBXPolygons(arrayBuffer);
+      if (!parsed || !parsed.geometries.length) return 0;
+      var meshes = collectMeshes(object);
+      if (meshes.length !== parsed.geometries.length) return 0;
+      var stashed = 0;
+      for (var i = 0; i < meshes.length; i++) {
+        var sizes = parsed.geometries[i].polygonSizes;
+        var expect = 0;
+        for (var s = 0; s < sizes.length; s++) expect += sizes[s] - 2;
+        if (expect !== triCountOfGeo(meshes[i].geometry)) return 0;
+        meshes[i].geometry.userData = meshes[i].geometry.userData || {};
+        meshes[i].geometry.userData.fbxPolySizes = sizes;
+        meshes[i].geometry.userData.fbxPolyVersion = parsed.version;
+        stashed++;
+      }
+      return stashed;
+    } catch (e) { return 0; }
+  }
+
+  /* Map tam giác → polygon: FBXLoader triangulate fan theo thứ tự
+     polygon nên tam giác thứ t thuộc polygon thứ triPoly[t]. */
+  function buildTriPoly(sizes, triCount) {
+    var triPoly = new Int32Array(triCount);
+    triPoly.fill(-1);
+    var t = 0;
+    for (var pi = 0; pi < sizes.length; pi++) {
+      var n = sizes[pi] - 2;
+      for (var k = 0; k < n; k++) { if (t < triCount) triPoly[t] = pi; t++; }
+    }
+    return triPoly;
+  }
+
+  /* Dựng cặp tam giác của từng quad gốc trên lưới ĐÃ WELD (giữ thứ tự
+     tam giác). Fan (0,1,2)+(0,2,3) → tri1=(a,b,c), tri2=(a,c,d),
+     quad [a,b,c,d], đường chéo gốc a–c. Kiểm fan: tri2[0]===tri1[0]
+     và tri2[1]===tri1[2] (cùng corner → cùng weld key nên cùng index).
+     Trả { pairs: [{quad, tA, tB, poly}], stats }. */
+  function originalQuadPairs(geometry, sizes) {
+    var idx = geometry.index ? geometry.index.array : null;
+    var pos = geometry.attributes.position;
+    var nTri = idx ? Math.floor(idx.length / 3) : Math.floor(pos.count / 3);
+    var triPoly = buildTriPoly(sizes, nTri);
+    function triVert(t, k) { return idx ? idx[t * 3 + k] : t * 3 + k; }
+    var pairs = [];
+    var stats = { quadsInFile: 0, pairsFound: 0, fanMismatch: 0, degenerate: 0, trisInFile: 0 };
+    for (var s = 0; s < sizes.length; s++) {
+      if (sizes[s] === 4) stats.quadsInFile++;
+      stats.trisInFile += sizes[s] - 2;
+    }
+    var byPoly = new Map();
+    for (var t = 0; t < nTri; t++) {
+      var pi = triPoly[t];
+      if (pi < 0) continue;
+      if (!byPoly.get(pi)) byPoly.set(pi, []);
+      byPoly.get(pi).push(t);
+    }
+    byPoly.forEach(function (tris, pi) {
+      if (sizes[pi] !== 4 || tris.length !== 2) return;
+      var tA = tris[0], tB = tris[1];
+      var a = triVert(tA, 0), b = triVert(tA, 1), c = triVert(tA, 2);
+      var a2 = triVert(tB, 0), c2 = triVert(tB, 1), d = triVert(tB, 2);
+      if (a2 !== a || c2 !== c) { stats.fanMismatch++; return; }
+      if (a === b || b === c || c === d || d === a || a === c || b === d) { stats.degenerate++; return; }
+      pairs.push({ quad: [a, b, c, d], tA: tA, tB: tB, poly: pi });
+      stats.pairsFound++;
+    });
+    return { pairs: pairs, stats: stats };
+  }
+
+  /* Tag mỗi đỉnh welded bằng id của chính nó (attribute tạm). Mọi bước
+     decimate (ArpDecimate/MixamoSafeExport.decimateMeshopt/Meshopt
+     trực tiếp + compact + weld) đều copy đủ attribute nên tag sống
+     sót; weld sau decimate không gộp được 2 pid khác nhau (key gồm
+     cả tag) — đó là đánh đổi có chủ ý để nhận diện chính xác, đo
+     thực tế không làm lệch tris/verts (xem REPORT). Xóa tag sau khi
+     map xong bằng untagPidGeometry. */
+  function tagPidGeometry(geometry) {
+    var THREE = getThree();
+    var n = geometry.attributes.position.count;
+    var pid = new Float32Array(n);
+    for (var i = 0; i < n; i++) pid[i] = i;
+    geometry.setAttribute(RETOPO_PID_ATTR, new THREE.BufferAttribute(pid, 1));
+    return geometry;
+  }
+  function untagPidGeometry(geometry) {
+    try { if (geometry && geometry.deleteAttribute) geometry.deleteAttribute(RETOPO_PID_ATTR); } catch (e) {}
+    return geometry;
+  }
+
+  /* Sau decimate: map cặp quad gốc (chỉ số = pid welded) sang chỉ số
+     đỉnh/tam giác của lưới mới. Trả { seeds: [{quad, tA, tB, joint}],
+     survived, total } — seed chỉ sống khi cả 2 tam giác fan còn
+     nguyên vẹn (đúng bộ 3 đỉnh) trong lưới mới. joint: cặp chạm vùng
+     khớp (tính trên lưới gốc trước decimate) thì đánh dấu để
+     mergeQuads bỏ qua như luật "không gộp qua vùng khớp". */
+  function mapSurvivingQuads(newGeometry, origPairs, jointTriOrig) {
+    var pidAttr = newGeometry.attributes[RETOPO_PID_ATTR];
+    var idx = newGeometry.index ? newGeometry.index.array : null;
+    var nTri = idx ? Math.floor(idx.length / 3) : Math.floor(newGeometry.attributes.position.count / 3);
+    var seeds = [];
+    var survived = 0;
+    if (!pidAttr) return { seeds: seeds, survived: 0, total: origPairs.pairs.length };
+    var pidToFinal = new Map();
+    for (var v = 0; v < pidAttr.count; v++) pidToFinal.set(pidAttr.getX(v), v);
+    var triByKey = new Map();
+    function triVert(t, k) { return idx ? idx[t * 3 + k] : t * 3 + k; }
+    for (var t = 0; t < nTri; t++) {
+      var vs = [triVert(t, 0), triVert(t, 1), triVert(t, 2)].sort(function (a, b) { return a - b; }).join(',');
+      triByKey.set(vs, t);
+    }
+    for (var i = 0; i < origPairs.pairs.length; i++) {
+      var pr = origPairs.pairs[i];
+      var q = pr.quad;
+      var fp0 = pidToFinal.get(q[0]), fp1 = pidToFinal.get(q[1]), fp2 = pidToFinal.get(q[2]), fp3 = pidToFinal.get(q[3]);
+      if (fp0 === undefined || fp1 === undefined || fp2 === undefined || fp3 === undefined) continue;
+      var kA = [fp0, fp1, fp2].sort(function (a, b) { return a - b; }).join(',');
+      var kB = [fp0, fp2, fp3].sort(function (a, b) { return a - b; }).join(',');
+      var tA = triByKey.get(kA), tB = triByKey.get(kB);
+      if (tA === undefined || tB === undefined) continue;
+      survived++;
+      var joint = !!(jointTriOrig && (jointTriOrig[pr.tA] || jointTriOrig[pr.tB]));
+      seeds.push({ quad: [fp0, fp1, fp2, fp3], tA: tA, tB: tB, joint: joint });
+    }
+    return { seeds: seeds, survived: survived, total: origPairs.pairs.length };
+  }
+
   /* ---------------- decimate 1 geometry ----------------
      Ưu tiên ArpDecimate.decimateGeometry (weld + meshopt simplify +
      bảo vệ vùng khớp + sai số leo thang — đã kiểm chứng ở nút Tối ưu
@@ -382,7 +652,11 @@
      nên không bao giờ xuất hiện trong edge map (vẫn kiểm UV显式
      phòng khi geometry chưa weld).
      Kết quả ghi vào geometry.userData.retopo (quads = danh sách
-     [p,u,q,v], tris = tam giác còn lại) + thống kê lý do bỏ qua. */
+     [p,u,q,v], tris = tam giác còn lại) + thống kê lý do bỏ qua.
+     ĐƯỜNG 1: opts.originalQuads = [{quad:[a,b,c,d], tA, tB, joint}]
+     (quad gốc còn sống sót sau decimate, đường chéo a–c) được seed
+     TRƯỚC lượt greedy; opts.seedMaxAngleDeg chỉnh riêng ngưỡng
+     dihedral cho seed (mặc định = ngưỡng gộp). */
   function mergeQuads(geometry, opts) {
     opts = opts || {};
     var THREE = getThree();
@@ -440,6 +714,53 @@
     }
     function vsub(i, j, out) { out[0] = pos.getX(i) - pos.getX(j); out[1] = pos.getY(i) - pos.getY(j); out[2] = pos.getZ(i) - pos.getZ(j); }
     function vlen(v) { return Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+    /* Kiểm hình học 1 quad [p,u,q,v] (đường chéo u–v): lồi bằng phép
+       thử 2 ĐƯỜNG CHÉO cắt nhau trong mặt phẳng trung bình Newell +
+       tỉ lệ cạnh ≤ maxAspect. Trả 'ok' | 'degenerate' | 'nonConvex' |
+       'aspect'. Dùng chung cho ứng viên greedy lẫn seed quad gốc
+       (đường 1) để 2 đường qua cùng 1 cổng chất lượng. */
+    var tmpQ = [0, 0, 0];
+    function validateQuadGeometry(quad) {
+      var qnx = 0, qny = 0, qnz = 0;
+      for (var qi = 0; qi < 4; qi++) {
+        var c0 = quad[qi], c1 = quad[(qi + 1) % 4];
+        var x0 = pos.getX(c0), y0 = pos.getY(c0), z0 = pos.getZ(c0);
+        var x1 = pos.getX(c1), y1 = pos.getY(c1), z1 = pos.getZ(c1);
+        qnx += (y0 - y1) * (z0 + z1); qny += (z0 - z1) * (x0 + x1); qnz += (x0 - x1) * (y0 + y1);
+      }
+      var qnl = Math.sqrt(qnx * qnx + qny * qny + qnz * qnz);
+      if (qnl < 1e-12) return 'degenerate';
+      qnx /= qnl; qny /= qnl; qnz /= qnl;
+      var minE = Infinity, maxE = 0;
+      for (var qj = 0; qj < 4; qj++) {
+        var v0 = quad[qj], v1 = quad[(qj + 1) % 4];
+        vsub(v1, v0, tmpQ);
+        var el = vlen(tmpQ);
+        if (el < minE) minE = el;
+        if (el > maxE) maxE = el;
+      }
+      var p = quad[0], u = quad[1], q = quad[2], v = quad[3];
+      var pqx = pos.getX(q) - pos.getX(p), pqy = pos.getY(q) - pos.getY(p), pqz = pos.getZ(q) - pos.getZ(p);
+      var upx = pos.getX(u) - pos.getX(p), upy = pos.getY(u) - pos.getY(p), upz = pos.getZ(u) - pos.getZ(p);
+      var vpx = pos.getX(v) - pos.getX(p), vpy = pos.getY(v) - pos.getY(p), vpz = pos.getZ(v) - pos.getZ(p);
+      var c1x = pqy * upz - pqz * upy, c1y = pqz * upx - pqx * upz, c1z = pqx * upy - pqy * upx;
+      var c2x = pqy * vpz - pqz * vpy, c2y = pqz * vpx - pqx * vpz, c2z = pqx * vpy - pqy * vpx;
+      var d1 = c1x * qnx + c1y * qny + c1z * qnz;
+      var d2 = c2x * qnx + c2y * qny + c2z * qnz;
+      var uvx = pos.getX(v) - pos.getX(u), uvy = pos.getY(v) - pos.getY(u), uvz = pos.getZ(v) - pos.getZ(u);
+      var pux = pos.getX(p) - pos.getX(u), puy = pos.getY(p) - pos.getY(u), puz = pos.getZ(p) - pos.getZ(u);
+      var qux = pos.getX(q) - pos.getX(u), quy = pos.getY(q) - pos.getY(u), quz = pos.getZ(q) - pos.getZ(u);
+      var c3x = uvy * puz - uvz * puy, c3y = uvz * pux - uvx * puz, c3z = uvx * puy - uvy * pux;
+      var c4x = uvy * quz - uvz * quy, c4y = uvz * qux - uvx * quz, c4z = uvx * quy - uvy * qux;
+      var d3 = c3x * qnx + c3y * qny + c3z * qnz;
+      var d4 = c4x * qnx + c4y * qny + c4z * qnz;
+      var epsD = 1e-9 * Math.max(Math.abs(d1), Math.abs(d2), Math.abs(d3), Math.abs(d4), 1e-30);
+      var convex = ((d1 > epsD && d2 < -epsD) || (d1 < -epsD && d2 > epsD)) &&
+        ((d3 > epsD && d4 < -epsD) || (d3 < -epsD && d4 > epsD));
+      if (!convex) return 'nonConvex';
+      if (minE <= 1e-9 || maxE / minE > maxAspect) return 'aspect';
+      return 'ok';
+    }
     /* Ứng viên: cạnh manifold (đúng 2 tam giác) + đủ điều kiện. */
     var cands = [];
     var skipped = { seam: 0, nonPlanar: 0, nonConvex: 0, aspect: 0, valence: 0, joint: 0, degenerate: 0 };
@@ -475,53 +796,83 @@
          phải ở 2 phía của (u,v) — cả 2 đường chéo phải cắt nhau
          thì quad mới lồi. */
       var quad = [p, u, q, v];
-      var qnx = 0, qny = 0, qnz = 0;
-      for (var qi = 0; qi < 4; qi++) {
-        var c0 = quad[qi], c1 = quad[(qi + 1) % 4];
-        var x0 = pos.getX(c0), y0 = pos.getY(c0), z0 = pos.getZ(c0);
-        var x1 = pos.getX(c1), y1 = pos.getY(c1), z1 = pos.getZ(c1);
-        qnx += (y0 - y1) * (z0 + z1); qny += (z0 - z1) * (x0 + x1); qnz += (x0 - x1) * (y0 + y1);
-      }
-      var qnl = Math.sqrt(qnx * qnx + qny * qny + qnz * qnz);
-      if (qnl < 1e-12) { skipped.degenerate++; return; }
-      qnx /= qnl; qny /= qnl; qnz /= qnl;
-      var minE = Infinity, maxE = 0;
-      for (var qj = 0; qj < 4; qj++) {
-        var v0 = quad[qj], v1 = quad[(qj + 1) % 4];
-        vsub(v1, v0, tmpA);
-        var el = vlen(tmpA);
-        if (el < minE) minE = el;
-        if (el > maxE) maxE = el;
-      }
-      /* Đường chéo (p,q) cắt (u,v)? u,v ở 2 phía của đường (p,q). */
-      var pqx = pos.getX(q) - pos.getX(p), pqy = pos.getY(q) - pos.getY(p), pqz = pos.getZ(q) - pos.getZ(p);
-      var upx = pos.getX(u) - pos.getX(p), upy = pos.getY(u) - pos.getY(p), upz = pos.getZ(u) - pos.getZ(p);
-      var vpx = pos.getX(v) - pos.getX(p), vpy = pos.getY(v) - pos.getY(p), vpz = pos.getZ(v) - pos.getZ(p);
-      var c1x = pqy * upz - pqz * upy, c1y = pqz * upx - pqx * upz, c1z = pqx * upy - pqy * upx;
-      var c2x = pqy * vpz - pqz * vpy, c2y = pqz * vpx - pqx * vpz, c2z = pqx * vpy - pqy * vpx;
-      var d1 = c1x * qnx + c1y * qny + c1z * qnz;
-      var d2 = c2x * qnx + c2y * qny + c2z * qnz;
-      /* Chiều ngược: p,q ở 2 phía của đường (u,v). */
-      var uvx = pos.getX(v) - pos.getX(u), uvy = pos.getY(v) - pos.getY(u), uvz = pos.getZ(v) - pos.getZ(u);
-      var pux = pos.getX(p) - pos.getX(u), puy = pos.getY(p) - pos.getY(u), puz = pos.getZ(p) - pos.getZ(u);
-      var qux = pos.getX(q) - pos.getX(u), quy = pos.getY(q) - pos.getY(u), quz = pos.getZ(q) - pos.getZ(u);
-      var c3x = uvy * puz - uvz * puy, c3y = uvz * pux - uvx * puz, c3z = uvx * puy - uvy * pux;
-      var c4x = uvy * quz - uvz * quy, c4y = uvz * qux - uvx * quz, c4z = uvx * quy - uvy * qux;
-      var d3 = c3x * qnx + c3y * qny + c3z * qnz;
-      var d4 = c4x * qnx + c4y * qny + c4z * qnz;
-      var epsD = 1e-9 * Math.max(Math.abs(d1), Math.abs(d2), Math.abs(d3), Math.abs(d4), 1e-30);
-      var convex = ((d1 > epsD && d2 < -epsD) || (d1 < -epsD && d2 > epsD)) &&
-        ((d3 > epsD && d4 < -epsD) || (d3 < -epsD && d4 > epsD));
-      if (!convex) { skipped.nonConvex++; return; }
-      if (minE <= 1e-9 || maxE / minE > maxAspect) { skipped.aspect++; return; }
-      cands.push({ tA: tA, tB: tB, quad: quad, dot: dot });
+      var vres = validateQuadGeometry(quad);
+      if (vres === 'degenerate') { skipped.degenerate++; return; }
+      if (vres === 'nonConvex') { skipped.nonConvex++; return; }
+      if (vres === 'aspect') { skipped.aspect++; return; }
+      /* ĐƯỜNG 2 (V1b): tỉ lệ dài r = cạnh chung / TB 4 cạnh ngoài.
+         Đường chéo quad gốc dài ~√2× cạnh bên (p50 r ≈ 1,42), cạnh
+         giữa 2 quad ≈ 1× cạnh bên (p50 r ≈ 0,82) — chấm điểm
+         dot + (r−1) khôi phục ~85% quad gốc mà không cần ground
+         truth (đo ở vòng 2, đường 2+3). */
+      vsub(v, u, tmpA);
+      var edgeLen = vlen(tmpA);
+      var outerMean = 0;
+      for (var qe = 0; qe < 4; qe++) { vsub(quad[(qe + 1) % 4], quad[qe], tmpA); outerMean += vlen(tmpA); }
+      outerMean /= 4;
+      var rRatio = outerMean > 0 ? edgeLen / outerMean : 1;
+      cands.push({ tA: tA, tB: tB, quad: quad, dot: dot, r: rRatio });
     });
-    /* Greedy: phẳng nhất gộp trước. */
-    cands.sort(function (a, b) { return b.dot - a.dot; });
+    /* Greedy: mặc định phẳng nhất gộp trước (mergeScore 'dot' — hành
+       vi vòng 1, giữ nguyên); 'v1b' chấm dot + 1,0×(r−1) — ưu tiên
+       cạnh chung dài (nghi là đường chéo quad gốc). */
+    var mergeScore = opts.mergeScore || 'dot';
+    function candScore(c) { return (mergeScore === 'v1b') ? c.dot + 1.0 * (c.r - 1) : c.dot; }
+    cands.sort(function (a, b) { return candScore(b) - candScore(a); });
     var used = new Uint8Array(nTri);
     var valence = new Map();
     var quads = [];
     var skippedValence = 0;
+    /* ĐƯỜNG 1 — seed quad gốc TRƯỚC lượt greedy. Mỗi seed là 1 quad
+       gốc còn sống sót sau decimate: 2 tam giác của nó không thuộc
+       polygon nào khác nên các seed không cạnh tranh tam giác với
+       nhau (chỉ cạnh tranh valence đỉnh). Seed qua cùng cổng chất
+       lượng: tồn tại đúng 2 tam giác chung đường chéo gốc, không
+       chạm vùng khớp, dihedral ≤ ngưỡng seed (mặc định = ngưỡng
+       gộp; chỉnh qua opts.seedMaxAngleDeg khi kiểm thử), lồi +
+       tỉ lệ cạnh như greedy. Đường chéo gốc nằm trong 1 polygon
+       nên KHÔNG BAO GIỜ vượt UV seam / material / biên skin (seam
+       chỉ nằm trên cạnh giữa 2 polygon). */
+    var seedMaxAngleDeg = (typeof opts.seedMaxAngleDeg === 'number') ? opts.seedMaxAngleDeg : maxAngleDeg;
+    var seedMaxAngleCos = Math.cos(seedMaxAngleDeg * Math.PI / 180);
+    var seedStats = { offered: 0, seeded: 0, skipped: { invalid: 0, joint: 0, nonPlanar: 0, nonConvex: 0, aspect: 0, degenerate: 0, valence: 0, used: 0 } };
+    var origSeeds = opts.originalQuads || null;
+    if (origSeeds && origSeeds.length) {
+      seedStats.offered = origSeeds.length;
+      for (var si = 0; si < origSeeds.length; si++) {
+        var sd = origSeeds[si];
+        var sq = sd.quad; /* [a,b,c,d], đường chéo gốc a–c, tris (a,b,c)+(a,c,d) */
+        var sA = sq[0], sB = sq[1], sC = sq[2], sD = sq[3];
+        var stA = sd.tA, stB = sd.tB;
+        var dKey = (sA < sC) ? (sA + '_' + sC) : (sC + '_' + sA);
+        var dent = edgeMap.get(dKey);
+        if (!dent || dent.tris.length !== 2) { seedStats.skipped.invalid++; continue; }
+        var hasA = dent.tris[0] === stA || dent.tris[1] === stA;
+        var hasB = dent.tris[0] === stB || dent.tris[1] === stB;
+        if (!hasA || !hasB || stA === stB) { seedStats.skipped.invalid++; continue; }
+        if (triThird(stA, sA, sC) !== sB || triThird(stB, sA, sC) !== sD) {
+          /* Thử hoán đổi tA/tB (phòng khi thứ tự tam giác đảo). */
+          if (triThird(stA, sA, sC) === sD && triThird(stB, sA, sC) === sB) { var tmpT = stA; stA = stB; stB = tmpT; }
+          else { seedStats.skipped.invalid++; continue; }
+        }
+        if (used[stA] || used[stB]) { seedStats.skipped.used++; continue; }
+        if (sd.joint && opts.protectJoints !== false) { seedStats.skipped.joint++; continue; }
+        var sdot = normals[stA * 3] * normals[stB * 3] + normals[stA * 3 + 1] * normals[stB * 3 + 1] + normals[stA * 3 + 2] * normals[stB * 3 + 2];
+        if (sdot < seedMaxAngleCos) { seedStats.skipped.nonPlanar++; continue; }
+        var gQuad = [sB, sA, sD, sC]; /* dạng greedy [p,u,q,v], đường chéo u–v = a–c */
+        var sv = validateQuadGeometry(gQuad);
+        if (sv === 'degenerate') { seedStats.skipped.degenerate++; continue; }
+        if (sv === 'nonConvex') { seedStats.skipped.nonConvex++; continue; }
+        if (sv === 'aspect') { seedStats.skipped.aspect++; continue; }
+        var okV2 = true;
+        for (var qk3 = 0; qk3 < 4; qk3++) { if ((valence.get(gQuad[qk3]) || 0) >= MERGE_MAX_VALENCE) { okV2 = false; break; } }
+        if (!okV2) { seedStats.skipped.valence++; continue; }
+        used[stA] = 1; used[stB] = 1;
+        for (var qk4 = 0; qk4 < 4; qk4++) valence.set(gQuad[qk4], (valence.get(gQuad[qk4]) || 0) + 1);
+        quads.push(gQuad);
+        seedStats.seeded++;
+      }
+    }
     for (var ci = 0; ci < cands.length; ci++) {
       var cd = cands[ci];
       if (used[cd.tA] || used[cd.tB]) continue;
@@ -545,16 +896,316 @@
     var result = {
       quads: quads.length, tris: trisLeft, faces: faces,
       quadRatio: faces > 0 ? quads.length / faces : 0,
-      quadList: quads, maxValence: maxValence, skipped: skipped
+      quadList: quads, maxValence: maxValence, skipped: skipped,
+      seedStats: seedStats, seededQuads: seedStats.seeded
     };
     try {
       geometry.userData = geometry.userData || {};
       geometry.userData.retopo = {
         quads: quads.length, tris: trisLeft,
-        quadList: quads, maxValence: maxValence, skipped: skipped
+        quadList: quads, maxValence: maxValence, skipped: skipped,
+        seedStats: seedStats, seededQuads: seedStats.seeded
       };
     } catch (e) {}
     return result;
+  }
+
+  /* ---------------- ĐƯỜNG 2+3 (vòng 2): collapse giữ quad ----------------
+     Meshopt không có per-edge weight (chỉ cờ LockBorder) nên không phạt
+     trực tiếp việc phá quad gốc. D2 hybrid: meshopt tới T_mid → gộp
+     giữa V1b (quad đã tạo được BẢO VỆ) → collapse cạnh chung của 2 tam
+     giác CHƯA gộp cho tới targetTris. Collapse 1 cạnh (a,b) chỉ làm
+     suy biến đúng 2 tam giác chứa nó (link-condition); các quad kề
+     chỉ bị dời tối đa 1 đỉnh (survivor ưu tiên đỉnh thuộc quad để giữ
+     nguyên hình quad). Mỗi collapse: −2 tris, 0 quad mất.
+     Cổng pháp tuyến (60°): chặn gộp 2 mặt của chi tiết mỏng 2 lớp
+     (vạt áo dài — 2 đỉnh gần nhau nhưng thuộc 2 lớp pháp tuyến ngược
+     nhau; cap dài cạnh KHÔNG chặn được).
+     Trả { geometry, tris, collapses, stopped, skippedNormal, merges } —
+     merges là [r, s] từng lần collapse (chỉ số đỉnh TRƯỚC compact):
+     quad kề chỉ đổi đỉnh theo map này, không mất (2 tris của quad
+     vẫn còn sau khi thay đỉnh đã gộp bằng survivor của nó). */
+  function collapseTrisOnly(geo, quadList, targetTris, opts) {
+    opts = opts || {};
+    var THREE = getThree();
+    if (!THREE || !geo || !geo.index || !geo.index.array) {
+      return { geometry: geo, tris: triCountOfGeo(geo), collapses: 0, stopped: 'no-index', skippedNormal: 0 };
+    }
+    var posAttr = geo.attributes.position;
+    var nV = posAttr.count;
+    var idx = geo.index.array;
+    var nTri0 = Math.floor(idx.length / 3);
+    var protectedVerts = opts.protectedVerts || null;
+    function triKey(a, b, c) { return a + ',' + b + ',' + c; }
+    /* Tam giác nào đã nằm trong quad? */
+    var inQuad = new Uint8Array(nTri0);
+    var triByVerts = new Map();
+    for (var i = 0; i < nTri0; i++) {
+      var vs = [idx[i * 3], idx[i * 3 + 1], idx[i * 3 + 2]].sort(function (a, b) { return a - b; }).join(',');
+      triByVerts.set(vs, i);
+    }
+    (quadList || []).forEach(function (quad) {
+      var p = quad[0], u = quad[1], q = quad[2], v = quad[3];
+      var k1 = [u, v, p].sort(function (a, b) { return a - b; }).join(',');
+      var k2 = [v, u, q].sort(function (a, b) { return a - b; }).join(',');
+      var t1 = triByVerts.get(k1), t2 = triByVerts.get(k2);
+      if (t1 !== undefined) inQuad[t1] = 1;
+      if (t2 !== undefined) inQuad[t2] = 1;
+    });
+    var px = new Float64Array(nV), py = new Float64Array(nV), pz = new Float64Array(nV);
+    for (var vi = 0; vi < nV; vi++) { px[vi] = posAttr.getX(vi); py[vi] = posAttr.getY(vi); pz[vi] = posAttr.getZ(vi); }
+    /* Danh sách tam giác sống: [a,b,c, state] — 1=tri lẻ sống, 2=tri trong quad, 0=chết. */
+    var tris = [];
+    for (var ti = 0; ti < nTri0; ti++) tris.push([idx[ti * 3], idx[ti * 3 + 1], idx[ti * 3 + 2], inQuad[ti] ? 2 : 1]);
+    var aliveTris = nTri0;
+    var vertTris = new Map(); /* v -> Set(triIdx) */
+    var vertNbrs = new Map(); /* v -> Set(nbr) */
+    function addTriToMaps(ti2) {
+      var t = tris[ti2];
+      for (var k = 0; k < 3; k++) {
+        var v = t[k];
+        var s = vertTris.get(v); if (!s) { s = new Set(); vertTris.set(v, s); }
+        s.add(ti2);
+        var nb = vertNbrs.get(v); if (!nb) { nb = new Set(); vertNbrs.set(v, nb); }
+        nb.add(t[(k + 1) % 3]); nb.add(t[(k + 2) % 3]);
+      }
+    }
+    for (var ai = 0; ai < nTri0; ai++) addTriToMaps(ai);
+    var quadVert = new Uint8Array(nV);
+    (quadList || []).forEach(function (quad) { for (var k = 0; k < 4; k++) quadVert[quad[k]] = 1; });
+    function edgeLen(a, b) {
+      var dx = px[a] - px[b], dy = py[a] - py[b], dz = pz[a] - pz[b];
+      return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    /* Ứng viên: cạnh chung của đúng 2 tri lẻ. Mảng + sort lười: mỗi vòng
+       tìm min bằng linear scan (T_mid ~60k tris → ứng viên vài nghìn,
+       collapse vài nghìn lần — chấp nhận được). */
+    var cands = [];
+    var edgeTris = new Map(); /* key a_b -> [t1,t2] */
+    for (var ei = 0; ei < nTri0; ei++) {
+      if (tris[ei][3] !== 1) continue;
+      for (var ek = 0; ek < 3; ek++) {
+        var a = tris[ei][ek], b = tris[ei][(ek + 1) % 3];
+        var key = a < b ? a + '_' + b : b + '_' + a;
+        var e = edgeTris.get(key);
+        if (!e) { e = []; edgeTris.set(key, e); }
+        e.push(ei);
+      }
+    }
+    edgeTris.forEach(function (ts, key) {
+      if (ts.length !== 2) return;
+      if (tris[ts[0]][3] !== 1 || tris[ts[1]][3] !== 1) return;
+      var parts = key.split('_');
+      var a = +parts[0], b = +parts[1];
+      if (protectedVerts && (protectedVerts.has(a) || protectedVerts.has(b))) return;
+      cands.push({ a: a, b: b, len: edgeLen(a, b) });
+    });
+    var collapses = 0;
+    var stopped = 'target-reached';
+    var skippedNormal = 0;
+    var merges = []; /* [r, s] từng lần collapse r→s — để kiểm chứng/khôi phục: quad kề chỉ đổi đỉnh theo map này, không mất. */
+    function avgNormalAround(v, excludeT1, excludeT2) {
+      var nx = 0, ny = 0, nz = 0;
+      (vertTris.get(v) || new Set()).forEach(function (tj) {
+        if (tj === excludeT1 || tj === excludeT2) return;
+        var t = tris[tj];
+        if (t[3] === 0) return;
+        var ax = px[t[0]], ay = py[t[0]], az = pz[t[0]];
+        var bx = px[t[1]], by = py[t[1]], bz = pz[t[1]];
+        var cx = px[t[2]], cy = py[t[2]], cz = pz[t[2]];
+        var e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+        var e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+        nx += e1y * e2z - e1z * e2y; ny += e1z * e2x - e1x * e2z; nz += e1x * e2y - e1y * e2x;
+      });
+      var l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (l < 1e-12) return null;
+      return [nx / l, ny / l, nz / l];
+    }
+    /* Link-condition: collapse (r→s) an toàn nếu N(r) ∩ N(s) = đúng 2 đỉnh
+       (2 đỉnh đối của 2 tam giác chung cạnh). */
+    function linkOk(r, s) {
+      var nr = vertNbrs.get(r), ns = vertNbrs.get(s);
+      if (!nr || !ns) return false;
+      var common = 0;
+      nr.forEach(function (v) { if (v !== s && ns.has(v)) common++; });
+      return common === 2;
+    }
+    while (aliveTris > targetTris) {
+      if (!cands.length) { stopped = 'no-candidates'; break; }
+      var maxLen = opts.maxCollapseLen || Infinity;
+      var bi = -1, bl = Infinity;
+      for (var ci = 0; ci < cands.length; ci++) {
+        if (cands[ci].len <= maxLen && cands[ci].len < bl) { bl = cands[ci].len; bi = ci; }
+      }
+      if (bi < 0) { stopped = 'length-cap'; break; }
+      var cand = cands[bi];
+      cands[bi] = cands[cands.length - 1]; cands.pop();
+      var ca = cand.a, cb = cand.b;
+      /* Cạnh còn là cạnh chung của đúng 2 tri lẻ sống? (tính lại tại chỗ —
+         edgeTris ban đầu đã lỗi thời sau các lần collapse). */
+      var shared = [];
+      (vertTris.get(ca) || new Set()).forEach(function (tj) {
+        if (tris[tj][3] !== 1) return;
+        var tt = tris[tj];
+        if (tt[0] === cb || tt[1] === cb || tt[2] === cb) shared.push(tj);
+      });
+      if (shared.length !== 2) continue;
+      var t1 = shared[0], t2 = shared[1];
+      if (opts.maxNormalAngleDeg) {
+        var nr = avgNormalAround(ca, t1, t2), ns = avgNormalAround(cb, t1, t2);
+        if (nr && ns) {
+          var dot = nr[0] * ns[0] + nr[1] * ns[1] + nr[2] * ns[2];
+          var ang = Math.acos(Math.max(-1, Math.min(1, dot))) * 180 / Math.PI;
+          if (ang > opts.maxNormalAngleDeg) { skippedNormal++; continue; }
+        }
+      }
+      /* Survivor: ưu tiên đỉnh thuộc quad (giữ nguyên hình quad). */
+      var s, r;
+      if (quadVert[ca] && !quadVert[cb]) { s = ca; r = cb; }
+      else if (quadVert[cb] && !quadVert[ca]) { s = cb; r = ca; }
+      else { s = ca; r = cb; }
+      if (protectedVerts && protectedVerts.has(r)) continue;
+      if (!linkOk(r, s)) continue;
+      /* Collapse r → s: mọi tri chứa r (trừ t1,t2) đổi r thành s. */
+      var affected = Array.from(vertTris.get(r) || []);
+      for (var ak = 0; ak < affected.length; ak++) {
+        var ti3 = affected[ak];
+        if (ti3 === t1 || ti3 === t2) continue;
+        var t3 = tris[ti3];
+        for (var j = 0; j < 3; j++) if (t3[j] === r) t3[j] = s;
+      }
+      tris[t1][3] = 0; tris[t2][3] = 0; aliveTris -= 2;
+      var sSet = vertTris.get(s); if (!sSet) { sSet = new Set(); vertTris.set(s, sSet); }
+      affected.forEach(function (ti4) { if (ti4 !== t1 && ti4 !== t2) sSet.add(ti4); });
+      vertTris.delete(r);
+      var nbrsR = vertNbrs.get(r) || new Set();
+      var nbrsS = vertNbrs.get(s); if (!nbrsS) { nbrsS = new Set(); vertNbrs.set(s, nbrsS); }
+      nbrsR.forEach(function (v) {
+        if (v === s) return;
+        nbrsS.add(v);
+        var nv = vertNbrs.get(v);
+        if (nv) { nv.delete(r); nv.add(s); }
+      });
+      nbrsS.delete(r);
+      vertNbrs.delete(r);
+      merges.push([r, s]);
+      /* Thêm ứng viên mới cho mọi cạnh của các tri bị đổi + tri kề s. */
+      var checkTris = new Set(affected);
+      (vertTris.get(s) || new Set()).forEach(function (ti5) { checkTris.add(ti5); });
+      var seenEdge = new Set();
+      checkTris.forEach(function (ti6) {
+        var t6 = tris[ti6];
+        if (t6[3] !== 1) return;
+        for (var k6 = 0; k6 < 3; k6++) {
+          var u = t6[k6], v = t6[(k6 + 1) % 3];
+          var ek = u < v ? u + '_' + v : v + '_' + u;
+          if (seenEdge.has(ek)) continue;
+          seenEdge.add(ek);
+          var cnt = 0;
+          (vertTris.get(u) || new Set()).forEach(function (tj) {
+            if (tris[tj][3] !== 1) return;
+            var tt = tris[tj];
+            if ((tt[0] === u || tt[1] === u || tt[2] === u) && (tt[0] === v || tt[1] === v || tt[2] === v)) cnt++;
+          });
+          if (cnt === 2) cands.push({ a: u, b: v, len: edgeLen(u, v) });
+        }
+      });
+      collapses++;
+    }
+    /* Rebuild geometry: index từ tris sống (bỏ tri suy biến + trùng). */
+    var seen = new Set();
+    var newIdx = [];
+    for (var ri = 0; ri < tris.length; ri++) {
+      var rt = tris[ri];
+      if (rt[3] === 0) continue;
+      if (rt[0] === rt[1] || rt[1] === rt[2] || rt[2] === rt[0]) continue;
+      var ks = [rt[0], rt[1], rt[2]].sort(function (x, y) { return x - y; }).join(',');
+      if (seen.has(ks)) continue;
+      seen.add(ks);
+      newIdx.push(rt[0], rt[1], rt[2]);
+    }
+    var g2 = new THREE.BufferGeometry();
+    Object.keys(geo.attributes).forEach(function (name) { g2.setAttribute(name, geo.attributes[name].clone()); });
+    g2.setIndex(new THREE.BufferAttribute(new Uint32Array(newIdx), 1));
+    g2.computeBoundingBox(); g2.computeBoundingSphere();
+    var g3 = compactGeometry(g2);
+    return { geometry: g3, tris: Math.floor(newIdx.length / 3), collapses: collapses, stopped: stopped, skippedNormal: skippedNormal, merges: merges };
+  }
+
+  /* Trung vị dài cạnh (lấy mẫu tối đa ~5.000 tam giác) — dùng làm cap
+     collapse (2,5× trung vị, theo từng mesh, không hardcode cm). */
+  function medianEdge(geo) {
+    var pos = geo.attributes.position;
+    var idx = geo.index ? geo.index.array : null;
+    var nTri = triCountOfGeo(geo);
+    var lens = [];
+    var step = Math.max(1, Math.floor(nTri / 5000));
+    for (var t = 0; t < nTri; t += step) {
+      for (var k = 0; k < 3; k++) {
+        var a = idx ? idx[t * 3 + k] : t * 3 + k;
+        var b = idx ? idx[t * 3 + (k + 1) % 3] : t * 3 + (k + 1) % 3;
+        lens.push(Math.sqrt(
+          (pos.getX(a) - pos.getX(b)) * (pos.getX(a) - pos.getX(b)) +
+          (pos.getY(a) - pos.getY(b)) * (pos.getY(a) - pos.getY(b)) +
+          (pos.getZ(a) - pos.getZ(b)) * (pos.getZ(a) - pos.getZ(b))));
+      }
+    }
+    lens.sort(function (x, y) { return x - y; });
+    return lens[Math.floor(lens.length / 2)] || 1;
+  }
+
+  /* jointTri + protectedVerts trên 1 geometry CỤ THỂ (đúng chỉ số).
+     SỬA BUG VÒNG 1 (cả 2 worker vòng 2 đều phát hiện): jointTri trước đây
+     tính trên geometry GỐC rồi đưa cho mergeQuads trên geometry ĐÃ
+     decimate — decimate (đặc biệt đường joint-split của ArpDecimate)
+     xếp lại thứ tự tam giác nên chỉ số lệch nhau, luật "không gộp qua
+     vùng khớp" ở lượt greedy gần như không ăn khớp. Từ vòng 2, tính
+     lại sau MỖI lần geometry đổi (sau decimate, sau collapse) bằng tâm
+     tam giác (world) so khớp + đỉnh trong bán kính khớp. */
+  function jointMasks(geo, mesh, joints, radius) {
+    var nTri = triCountOfGeo(geo);
+    var jointTri = new Uint8Array(nTri);
+    var protVerts = new Set();
+    if (!joints || !joints.length) return { jointTri: jointTri, protVerts: protVerts };
+    var pos = geo.attributes.position;
+    var idx = geo.index ? geo.index.array : null;
+    var r2 = radius * radius;
+    var mw = mesh && mesh.matrixWorld ? mesh.matrixWorld.elements : null;
+    function wpos(i) {
+      var x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      if (mw) {
+        var wx = mw[0] * x + mw[4] * y + mw[8] * z + mw[12];
+        var wy = mw[1] * x + mw[5] * y + mw[9] * z + mw[13];
+        var wz = mw[2] * x + mw[6] * y + mw[10] * z + mw[14];
+        return [wx, wy, wz];
+      }
+      return [x, y, z];
+    }
+    function nearJoint(x, y, z) {
+      for (var j = 0; j < joints.length; j++) {
+        var dx = x - joints[j].x, dy = y - joints[j].y, dz = z - joints[j].z;
+        if (dx * dx + dy * dy + dz * dz < r2) return true;
+      }
+      return false;
+    }
+    for (var v = 0; v < pos.count; v++) {
+      var w = wpos(v);
+      if (nearJoint(w[0], w[1], w[2])) protVerts.add(v);
+    }
+    for (var t = 0; t < nTri; t++) {
+      var i0 = idx ? idx[t * 3] : t * 3, i1 = idx ? idx[t * 3 + 1] : t * 3 + 1, i2 = idx ? idx[t * 3 + 2] : t * 3 + 2;
+      var cx = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
+      var cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
+      var cz = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
+      var wx = cx, wy = cy, wz = cz;
+      if (mw) {
+        wx = mw[0] * cx + mw[4] * cy + mw[8] * cz + mw[12];
+        wy = mw[1] * cx + mw[5] * cy + mw[9] * cz + mw[13];
+        wz = mw[2] * cx + mw[6] * cy + mw[10] * cz + mw[14];
+      }
+      if (nearJoint(wx, wy, wz)) jointTri[t] = 1;
+    }
+    return { jointTri: jointTri, protVerts: protVerts };
   }
 
   /* ---------------- độ lệch bề mặt (lấy mẫu có seed) ----------------
@@ -785,7 +1436,15 @@
 
   /* ---------------- pipeline chính (async, có hủy) ----------------
      opts: { targetQuads, surfaceType ('organic'|'hard'),
-       protectJoints (mặc định true), deviationSamples }.
+       protectJoints (mặc định true), deviationSamples,
+       seedMaxAngleDeg (ĐƯỜNG 1: ngưỡng dihedral riêng cho seed
+       quad gốc, mặc định 45 — xem đường 1 §4) }.
+     ĐƯỜNG 1: geometry nào có userData.fbxPolySizes (stash ở điểm
+     import FBX bằng attachFBXPolygons) thì quad gốc được seed trước
+     lượt greedy; không có sizes (GLB, FBX ASCII, parse lỗi) thì
+     chạy đúng đường cũ.
+     ĐƯỜNG 2+3: decimate tới T_mid = 1,2× targetTris → gộp giữa V1b
+     → collapse tris-only tới targetTris → gộp cuối 45°/6 (V1b).
      onProgress(pct, msg): 0–100. cancelFlag: { cancelled:true }
      thì dừng giữa các bước, trả { ok:false, cancelled:true }.
      KHÔNG sửa model gốc — mọi bước chạy trên bản clone. */
@@ -933,7 +1592,35 @@
                 }
               } catch (e) { jointTri = null; }
             }
-            var d = decimateOne(geo, pm.trisTarget, {
+            /* ĐƯỜNG 1 — quad gốc: dựng cặp tam giác quad gốc trên lưới
+               đã weld (giữ thứ tự tam giác), tag pid, rồi mới decimate.
+               jointTri ở trên tính trên lưới gốc theo đúng thứ tự tam
+               giác nên khớp luôn chỉ số tam giác welded (weld giữ thứ
+               tự) — dùng nó để đánh dấu seed chạm vùng khớp (chính xác
+               hơn jointTri truyền vào mergeQuads cho lượt greedy, vốn
+               lệch chỉ số sau decimate — xem REPORT §4). */
+            var origPairs = null, origSurvived = null;
+            var sizes1 = (geo.userData && geo.userData.fbxPolySizes) || null;
+            var geoForDecimate = geo;
+            if (sizes1 && sizes1.length) {
+              try {
+                var weldedPre = weldGeometry(geo);
+                var op = originalQuadPairs(weldedPre, sizes1);
+                if (op.pairs.length) {
+                  origPairs = op;
+                  tagPidGeometry(weldedPre);
+                  geoForDecimate = weldedPre;
+                }
+              } catch (e) { origPairs = null; geoForDecimate = geo; }
+            }
+            /* VÒNG 2 — decimate tới T_mid = 1,2× targetTris (đường 2+3):
+               meshopt phá ít cấu trúc quad hơn khi chỉ giảm nhẹ, phần
+               còn lại về target bằng collapse giữ quad (không phá quad
+               đã gộp). Khi không cần giảm (tris ≤ T_mid) thì
+               decimateOne chỉ weld. */
+            var seedDeg = (typeof opts.seedMaxAngleDeg === 'number') ? opts.seedMaxAngleDeg : 45;
+            var Tmid = Math.floor(pm.trisTarget * 1.2);
+            var d = decimateOne(geoForDecimate, Tmid, {
               modelH: H_local, targetError: undefined,
               joints: (protectJoints && joints.length) ? joints : null,
               jointRadius: jointRadius, matrixWorld: m.matrixWorld
@@ -943,8 +1630,68 @@
               return null;
             }
             m.geometry = d.geometry;
-            /* Gộp quad trên geometry đã decimate. */
-            var mg = mergeQuads(m.geometry, { surfaceType: surfaceType, protectJoints: protectJoints, jointTriangles: jointTri });
+            /* ĐƯỜNG 1 — map quad gốc sống sót sau decimate → seed
+               mergeQuads. jointTri ở trên tính trên lưới gốc theo đúng
+               thứ tự tam giác welded nên vẫn đúng chỉ số để đánh dấu
+               seed chạm vùng khớp; lượt greedy dùng jointTri tính LẠI
+               trên geometry hiện tại (jointMasks) — xem sửa bug ở đó. */
+            var origSeeds = null;
+            if (origPairs) {
+              try {
+                var mapped = mapSurvivingQuads(m.geometry, origPairs, jointTri);
+                origSurvived = mapped;
+                origSeeds = mapped.seeds;
+              } catch (e) { origSeeds = null; }
+            }
+            /* Map lại seed gốc trên geometry hiện tại (dùng sau mỗi lần
+               collapse — pid sống sót qua collapse vì collapse clone đủ
+               attribute; seed chỉ sống khi cả 2 tam giác fan còn nguyên
+               vẹn với đúng bộ 3 pid). */
+            function remapOrigSeeds() {
+              if (!origPairs) return null;
+              try { return mapSurvivingQuads(m.geometry, origPairs, jointTri).seeds; }
+              catch (e) { return null; }
+            }
+            /* Gộp quad trên geometry đã decimate (seed gốc trước,
+               greedy V1b sau — xem mergeQuads). jointTri tính LẠI trên
+               geometry hiện tại (sửa bug vòng 1: chỉ số lệch sau decimate). */
+            var mg = null;
+            var collapseInfo = null;
+            var jm = jointMasks(m.geometry, m, joints, jointRadius);
+            if (triCountOfGeo(m.geometry) > pm.trisTarget) {
+              /* (a) gộp giữa — ngưỡng CHẶT theo surfaceType, chấm V1b. */
+              mg = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: origSeeds, seedMaxAngleDeg: seedDeg });
+              /* (b) collapse tris-only tới targetTris (cap 2,5× cạnh
+                 trung vị + cổng pháp tuyến 60°). */
+              var med = medianEdge(m.geometry);
+              var col = collapseTrisOnly(m.geometry, mg.quadList, pm.trisTarget, { protectedVerts: jm.protVerts, maxCollapseLen: 2.5 * med, maxNormalAngleDeg: 60 });
+              collapseInfo = { collapses: col.collapses, stopped: col.stopped, tris: col.tris, medianEdge: med, skippedNormal: col.skippedNormal };
+              m.geometry = col.geometry;
+              if (triCountOfGeo(m.geometry) > pm.trisTarget * 1.10) {
+                /* Finish: gộp lại rồi collapse tiếp với cap 3× (chỉ khi
+                   còn thừa >10% — NGOÀI dung sai ±10% của module).
+                   Đo ở vòng 2 (probe-finish.js): finish KHÔNG đáng khi
+                   chỉ thừa vài % — cap 6× đổi −3,7% tris lấy +116% lệch
+                   max (6,15→13,29 mm) và còn mất vài quad; cap 3× vừa
+                   đủ kéo về gần target mà lệch chỉ ~8,5 mm. */
+                jm = jointMasks(m.geometry, m, joints, jointRadius);
+                var mgF = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: remapOrigSeeds(), seedMaxAngleDeg: seedDeg });
+                var med2 = medianEdge(m.geometry);
+                var col2 = collapseTrisOnly(m.geometry, mgF.quadList, pm.trisTarget, { protectedVerts: jm.protVerts, maxCollapseLen: 3 * med2, maxNormalAngleDeg: 60 });
+                collapseInfo.finish = { collapses: col2.collapses, stopped: col2.stopped, tris: col2.tris };
+                m.geometry = col2.geometry;
+              }
+              /* (c) gộp cuối — ngưỡng NỚI 45°/tỉ lệ 6, chấm V1b. */
+              jm = jointMasks(m.geometry, m, joints, jointRadius);
+              mg = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: remapOrigSeeds(), seedMaxAngleDeg: seedDeg, maxAngleDeg: 45, maxAspect: 6 });
+            } else {
+              /* Merge-only (tris ≤ target): gộp 1 lần bằng ngưỡng nới
+                 45°/6 như gộp cuối (đo ở vòng 2: +~8 điểm so với 30°/4). */
+              mg = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: origSeeds, seedMaxAngleDeg: seedDeg, maxAngleDeg: 45, maxAspect: 6 });
+            }
+            /* Gỡ tag pid khỏi geometry kết quả (không để attribute tạm
+               lọt vào GLB xuất / scene). */
+            untagPidGeometry(m.geometry);
             var uvCheck = verifyUV(m.geometry);
             var skinCheck = verifySkin(m);
             var dev = null;
@@ -963,6 +1710,12 @@
               simplified: d.simplified, jointProtected: !!d.jointProtected,
               quads: mg.quads, trisLeft: mg.tris, quadRatio: mg.quadRatio,
               maxValence: mg.maxValence, skippedMerge: mg.skipped,
+              origQuadsTotal: origPairs ? origPairs.pairs.length : 0,
+              origQuadsSurvived: origSurvived ? origSurvived.survived : 0,
+              origQuadsSeeded: mg.seedStats ? mg.seedStats.seeded : 0,
+              origSeedSkipped: mg.seedStats ? mg.seedStats.skipped : null,
+              origPairStats: origPairs ? origPairs.stats : null,
+              collapse: collapseInfo,
               uv: uvCheck, skin: skinCheck, deviation: dev
             });
             return null;
@@ -1107,7 +1860,9 @@
       var dev = r.deviation ? ('max ' + fmtMm(r.deviation.max) + ' · p95 ' + fmtMm(r.deviation.p95) + (r.deviation.approximate ? ' (xấp xỉ)' : '')) : '—';
       var skin = r.skin ? (r.skin.skinned ? (r.skin.ok ? 'giữ ✓ (' + r.skin.bones + ' xương)' : 'LỆCH weight!') : '—') : '—';
       var uv = r.uv ? (r.uv.hasUV ? (r.uv.countMatch && r.uv.inRange01 ? 'giữ ✓' : 'KIỂM TRA!') : 'không có') : '—';
-      rows += '<tr><td>' + r.mesh + '</td><td>' + fmtInt(r.trisBefore) + '</td><td>' + fmtInt(r.trisAfter) + '</td><td>' + fmtInt(r.quads) + ' (' + pct(r.quadRatio) + ')</td><td>' + uv + '</td><td>' + skin + '</td><td>' + dev + '</td></tr>';
+      var seedNote = (r.origQuadsTotal > 0) ? ' · seed ' + fmtInt(r.origQuadsSeeded || 0) + '/' + fmtInt(r.origQuadsTotal) : '';
+      var colNote = (r.collapse && r.collapse.collapses) ? ' · collapse ' + fmtInt(r.collapse.collapses) : '';
+      rows += '<tr><td>' + r.mesh + '</td><td>' + fmtInt(r.trisBefore) + '</td><td>' + fmtInt(r.trisAfter) + '</td><td>' + fmtInt(r.quads) + ' (' + pct(r.quadRatio) + ')' + seedNote + colNote + '</td><td>' + uv + '</td><td>' + skin + '</td><td>' + dev + '</td></tr>';
     });
     var warn = '';
     if (a.quadRatio < 0.5) warn += '<p style="color:#f0a35e">⚠ Tỉ lệ quad dưới 50% — mesh này nhiều chỗ cong/giao nhau nên quad gộp được ít; thử tăng số quad mục tiêu hoặc chấp nhận tris ở chỗ cong (Tripo cũng để ~10% tris).</p>';
@@ -1190,7 +1945,8 @@
     var flow = Retopology.retopologize(target, {
       targetQuads: targetQuads,
       surfaceType: surfaceType,
-      protectJoints: opts.protectJoints
+      protectJoints: opts.protectJoints,
+      seedMaxAngleDeg: opts.seedMaxAngleDeg
     }, function (pct, msg) {
       if (cancelFlag.cancelled) return;
       if (PS && PS.Notifications && PS.Notifications.updateLoading) {
@@ -1230,6 +1986,11 @@
     return flow;
   };
 
+  /* VÒNG 2 (đường 1): public — điểm import FBX (fbx-import.js,
+     model-manager.js) gọi R.attachFBXPolygons; _test chỉ dùng cho kiểm
+     thử, hook trình duyệt KHÔNG được đọc _test. */
+  Retopology.attachFBXPolygons = attachFBXPolygons;
+
   /* ---------------- test hooks ---------------- */
   Retopology._test = {
     collectMeshes: collectMeshes,
@@ -1244,6 +2005,17 @@
     verifyUV: verifyUV,
     verifySkin: verifySkin,
     cloneRoot: cloneRoot,
+    parseFBXPolygons: parseFBXPolygons,
+    attachFBXPolygons: attachFBXPolygons,
+    buildTriPoly: buildTriPoly,
+    originalQuadPairs: originalQuadPairs,
+    tagPidGeometry: tagPidGeometry,
+    untagPidGeometry: untagPidGeometry,
+    mapSurvivingQuads: mapSurvivingQuads,
+    collapseTrisOnly: collapseTrisOnly,
+    medianEdge: medianEdge,
+    jointMasks: jointMasks,
+    RETOPO_PID_ATTR: RETOPO_PID_ATTR,
     mulberry32: mulberry32,
     MERGE_ANGLE: MERGE_ANGLE,
     MERGE_MAX_ASPECT: MERGE_MAX_ASPECT,
