@@ -357,6 +357,213 @@
     return loader;
   };
 
+  /* FIX 8K (2026-12-03, dongnhan.glb): GLB chứa texture >4096px làm
+     createImageBitmap reject ("The source image could not be decoded.")
+     trên GPU cũ (max texture 4096 — Chrome cũ Win7, nhiều điện thoại),
+     GLTFLoader reject cả file nên import chết hoàn toàn dù mesh tốt.
+     Thu nhỏ ảnh quá lớn về maxSize TRƯỚC khi parse, rebuild lại GLB
+     (cùng thuật toán build-fixed.py: giữ thứ tự bufferView, pad 4).
+     Trả Promise<{buffer, downscaled:[{index, from, to}]}>.
+     Không có ảnh quá lớn → trả đúng buffer gốc. Lỗi bất cứ đâu → trả
+     buffer gốc (fail-open) để import chạy như cũ. Chỉ đụng bufferView
+     của ảnh nên không phá Draco/meshopt (geometry không động tới). */
+  U.downscaleOversizedGLBImages = function (arrayBuffer, maxSize) {
+    maxSize = maxSize || 4096;
+    var orig = arrayBuffer;
+    function ok(buf, list) { return { buffer: buf, downscaled: list || [] }; }
+    function padLen(n) { return (4 - (n % 4)) % 4; }
+    return Promise.resolve().then(function () {
+      if (!orig || orig.byteLength < 20) return ok(orig);
+      var dv = new DataView(orig);
+      if (dv.getUint32(0, true) !== 0x46546C67) return ok(orig); /* không phải GLB */
+      if (dv.getUint32(16, true) !== 0x4E4F534A) return ok(orig); /* chunk JSON */
+      var jsonLen = dv.getUint32(12, true);
+      var json;
+      try { json = JSON.parse(new TextDecoder().decode(new Uint8Array(orig, 20, jsonLen))); }
+      catch (e) { return ok(orig); }
+      if (!json.images || !json.bufferViews || !json.buffers || !json.buffers.length) return ok(orig);
+      var binStart = 20 + jsonLen + 8;
+      var binLen = dv.getUint32(20 + jsonLen, true);
+      if (binStart + binLen > orig.byteLength) return ok(orig);
+      var jobs = [];
+      json.images.forEach(function (img, idx) {
+        if (img.bufferView === undefined || img.bufferView === null) return;
+        var bv = json.bufferViews[img.bufferView];
+        if (!bv) return;
+        var bytes;
+        try { bytes = new Uint8Array(orig, binStart + (bv.byteOffset || 0), bv.byteLength); }
+        catch (e) { return; }
+        var dim = U._glbImageDimensions(bytes, img.mimeType);
+        if (!dim) return;
+        if (Math.max(dim.w, dim.h) <= maxSize) return;
+        jobs.push({ index: idx, bvIndex: img.bufferView, bytes: bytes,
+          mimeType: img.mimeType || 'image/png', from: dim.w + '×' + dim.h });
+      });
+      if (!jobs.length) return ok(orig);
+      /* Giải mã nối tiếp từng ảnh để đỡ RAM (mỗi ảnh 8K ~200 MB khi giải). */
+      var chain = Promise.resolve();
+      var results = {}; /* bvIndex -> {bytes, from, to, mimeType, imgIndex} */
+      jobs.forEach(function (job) {
+        chain = chain.then(function () {
+          return U._downscaleImageBytes(job.bytes, job.mimeType, maxSize).then(function (nb) {
+            if (nb) results[job.bvIndex] = { bytes: nb.bytes, from: job.from, to: nb.w + '×' + nb.h, mimeType: nb.mimeType, imgIndex: job.index };
+          });
+        });
+      });
+      return chain.then(function () {
+        var keys = Object.keys(results);
+        if (!keys.length) return ok(orig);
+        var rebuilt = U._rebuildGLBWithImages(orig, json, jsonLen, binStart, binLen, results, padLen);
+        if (!rebuilt) return ok(orig);
+        var list = keys.map(function (k) { return { index: results[k].imgIndex, from: results[k].from, to: results[k].to }; });
+        list.sort(function (a, b) { return a.index - b.index; });
+        return ok(rebuilt, list);
+      });
+    }).catch(function (e) {
+      try { console.warn('[Utils] downscale GLB 8K lỗi, dùng buffer gốc:', e); } catch (e2) {}
+      return ok(orig);
+    });
+  };
+
+  /* Đọc kích thước ảnh từ header, không giải mã: PNG đọc IHDR (w/h
+     big-endian ở byte 16-23), JPEG quét marker SOF0/1/2. Trả {w,h} | null. */
+  U._glbImageDimensions = function (bytes, mimeType) {
+    try {
+      if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+        var w = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+        var h = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+        if (w > 0 && h > 0) return { w: w, h: h };
+        return null;
+      }
+      if (bytes.length >= 4 && bytes[0] === 0xFF && bytes[1] === 0xD8) {
+        var off = 2;
+        while (off + 9 < bytes.length) {
+          if (bytes[off] !== 0xFF) { off++; continue; }
+          var marker = bytes[off + 1];
+          if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { off += 2; continue; }
+          var len = (bytes[off + 2] << 8) | bytes[off + 3];
+          if (len < 2) break;
+          if (marker === 0xC0 || marker === 0xC1 || marker === 0xC2) {
+            var hh = (bytes[off + 5] << 8) | bytes[off + 6];
+            var ww = (bytes[off + 7] << 8) | bytes[off + 8];
+            if (ww > 0 && hh > 0) return { w: ww, h: hh };
+            return null;
+          }
+          off += 2 + len;
+        }
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  /* Giải mã 1 ảnh rồi vẽ lại ≤maxSize lên canvas, trả bytes mới (PNG giữ
+     PNG, JPEG giữ JPEG q0.92, loại khác → PNG). Decode: thử createImageBitmap
+     trước (nhanh), reject (vd ảnh 8K trên GPU cũ) thì dùng <img> (giải mã
+     CPU, không dính giới hạn texture GPU). Trả null nếu không decode được. */
+  U._downscaleImageBytes = function (bytes, mimeType, maxSize) {
+    mimeType = mimeType || 'image/png';
+    if (typeof document === 'undefined' || typeof Blob === 'undefined') return Promise.resolve(null);
+    var blob = new Blob([bytes], { type: mimeType });
+    function decodeViaImg(b) {
+      return new Promise(function (resolve) {
+        var url = URL.createObjectURL(b);
+        var img = new Image();
+        img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = function () { URL.revokeObjectURL(url); resolve(null); };
+        img.src = url;
+      });
+    }
+    function decode() {
+      if (typeof createImageBitmap === 'function') {
+        return createImageBitmap(blob).catch(function () { return decodeViaImg(blob); });
+      }
+      return decodeViaImg(blob);
+    }
+    return decode().then(function (src) {
+      if (!src) return null;
+      var sw = src.width, sh = src.height;
+      if (!sw || !sh) return null;
+      var scale = Math.min(1, maxSize / Math.max(sw, sh));
+      var tw = Math.max(1, Math.round(sw * scale));
+      var th = Math.max(1, Math.round(sh * scale));
+      var canvas = document.createElement('canvas');
+      canvas.width = tw; canvas.height = th;
+      var ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(src, 0, 0, tw, th);
+      if (src.close) { try { src.close(); } catch (e) {} }
+      var outType = (mimeType === 'image/jpeg') ? 'image/jpeg' : 'image/png';
+      return new Promise(function (resolve) {
+        if (!canvas.toBlob) { resolve(null); return; }
+        canvas.toBlob(function (b2) {
+          if (!b2) { resolve(null); return; }
+          if (typeof b2.arrayBuffer === 'function') {
+            b2.arrayBuffer().then(function (ab) {
+              resolve({ bytes: new Uint8Array(ab), w: tw, h: th, mimeType: outType });
+            }, function () { resolve(null); });
+          } else {
+            var fr = new FileReader();
+            fr.onload = function () { resolve({ bytes: new Uint8Array(fr.result), w: tw, h: th, mimeType: outType }); };
+            fr.onerror = function () { resolve(null); };
+            fr.readAsArrayBuffer(b2);
+          }
+        }, outType, 0.92);
+      });
+    }).catch(function () { return null; });
+  };
+
+  /* Rebuild GLB sau khi thay bytes của 1 số ảnh: giữ thứ tự bufferView,
+     pad từng segment về bội 4, cập nhật byteOffset/byteLength + buffer
+     byteLength + độ dài chunk JSON/GLB. Trả ArrayBuffer mới | null. */
+  U._rebuildGLBWithImages = function (orig, json, jsonLen, binStart, binLen, results, padLen) {
+    try {
+      var bvs = json.bufferViews;
+      var segments = [];
+      var newBinLen = 0;
+      for (var i = 0; i < bvs.length; i++) {
+        var bv = bvs[i];
+        var seg;
+        if (results[i]) {
+          seg = results[i].bytes;
+          if (results[i].imgIndex !== undefined && json.images[results[i].imgIndex]) {
+            json.images[results[i].imgIndex].mimeType = results[i].mimeType;
+          }
+        } else {
+          seg = new Uint8Array(orig, binStart + (bv.byteOffset || 0), bv.byteLength);
+        }
+        bv.byteOffset = newBinLen;
+        bv.byteLength = seg.length;
+        segments.push(seg);
+        newBinLen += seg.length + padLen(seg.length);
+      }
+      var bin = new Uint8Array(newBinLen);
+      var off = 0;
+      segments.forEach(function (seg) { bin.set(seg, off); off += seg.length + padLen(seg.length); });
+      json.buffers[0].byteLength = newBinLen;
+      var jsonBytes = new TextEncoder().encode(JSON.stringify(json));
+      var jsonPadded = new Uint8Array(jsonBytes.length + padLen(jsonBytes.length));
+      jsonPadded.set(jsonBytes, 0);
+      jsonPadded.fill(0x20, jsonBytes.length); /* pad JSON bằng space */
+      var total = 12 + 8 + jsonPadded.length + 8 + newBinLen;
+      var out = new Uint8Array(total);
+      var dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x46546C67, true);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, jsonPadded.length, true);
+      dv.setUint32(16, 0x4E4F534A, true);
+      out.set(jsonPadded, 20);
+      var bOff = 20 + jsonPadded.length;
+      dv.setUint32(bOff, newBinLen, true);
+      dv.setUint32(bOff + 4, 0x004E4942, true);
+      out.set(bin, bOff + 8);
+      return out.buffer;
+    } catch (e) {
+      try { console.warn('[Utils] rebuild GLB lỗi:', e); } catch (e2) {}
+      return null;
+    }
+  };
+
   /* ---------- Toast/format shortcuts đăng ký sau (notifications) ---------- */
 
   /* Export namespace */

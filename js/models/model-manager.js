@@ -153,6 +153,24 @@
       }
       const loader = createGLTFLoader();
       PixiStudio.Notifications.showLoading('Đang parse ' + (name || 'model') + '…');
+      /* FIX 8K (2026-12-03, dongnhan.glb): texture >4096 làm createImageBitmap
+         reject trên GPU cũ → cả import chết. Thu nhỏ trước khi parse (giữ
+         nguyên file gốc của user); lỗi ở bước này thì parse buffer gốc như
+         cũ (fail-open). */
+      var prep = (U.downscaleOversizedGLBImages)
+        ? U.downscaleOversizedGLBImages(arrayBuffer, 4096)
+        : Promise.resolve({ buffer: arrayBuffer, downscaled: [] });
+      prep.then(function (res) {
+        if (res && res.buffer) arrayBuffer = res.buffer;
+        if (res && res.downscaled && res.downscaled.length) {
+          try {
+            var ds = res.downscaled.map(function (x) { return 'ảnh ' + (x.index + 1) + ' ' + x.from + ' → ' + x.to; }).join(', ');
+            PixiStudio.Notifications.show({ type: 'info', message: 'Đã thu nhỏ texture quá lớn về 4K để import được (' + ds + '). File gốc của bạn không thay đổi.' });
+          } catch (e) {}
+        }
+        doParse();
+      }, function () { doParse(); });
+      function doParse() {
       try {
         loader.parse(arrayBuffer, '', function (gltf) {
           PixiStudio.Notifications.hideLoading();
@@ -195,6 +213,7 @@
       } catch (err) {
         PixiStudio.Notifications.hideLoading();
         reject(err);
+      }
       }
     });
   };
