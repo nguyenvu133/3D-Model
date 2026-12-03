@@ -393,6 +393,17 @@
         else bus.emit('notify', { type: 'error', title: 'Tối ưu FBX', message: 'SaveManager chưa sẵn sàng.' });
       });
     }
+    /* Topbar "Giảm Retopology" → giảm lưới model đang ở trong scene
+       về số quad mục tiêu (đọc từ input cạnh nút, để trống thì tự
+       gợi ý theo model) — chạy trên bản sao, báo cáo trước/sau rồi
+       mới cho áp dụng vào scene / tải GLB. */
+    const topRetopo = document.getElementById('btn-retopology');
+    if (topRetopo) {
+      topRetopo.addEventListener('click', function () {
+        if (PixiStudio.Retopology && PixiStudio.Retopology.run) PixiStudio.Retopology.run();
+        else bus.emit('notify', { type: 'error', title: 'Giảm Retopology', message: 'Retopology chưa sẵn sàng.' });
+      });
+    }
     /* Topbar "Tạo Skeleton + Skin" (user 2026-11-28 ~20:37) → 1 bấm tự
        tạo skeleton Mixamo 41 xương + skin weights cho model đang load,
        KHÔNG đặt marker tay, KHÔNG tải file: gọi AutoRigPro.run với
