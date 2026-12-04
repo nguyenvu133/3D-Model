@@ -389,7 +389,7 @@
         var d0 = simplifyOnce(welded, targetTris, err);
         if (!d0) return { geometry: welded, trisBefore: trisBefore, trisAfter: trisBefore, simplified: false, jointProtected: false, error: 'meshopt không khả dụng hoặc không giảm được' };
         var g0 = weldGeometry(compactGeometry(d0.geometry));
-        return { geometry: g0, trisBefore: trisBefore, trisAfter: triCountOfGeo(g0), simplified: true, jointProtected: false, jointTris: split.jointTris, meshoptErr: d0.err };
+        return { geometry: g0, trisBefore: trisBefore, trisAfter: triCountOfGeo(g0), simplified: triCountOfGeo(g0) < trisBefore, jointProtected: false, jointTris: split.jointTris, meshoptErr: d0.err };
       }
       var restTarget = Math.max(1, targetTris - split.jointTris);
       var newRestIdx = split.restIdx;
@@ -418,7 +418,7 @@
     var d1 = simplifyOnce(welded, targetTris, err);
     if (!d1) return { geometry: welded, trisBefore: trisBefore, trisAfter: trisBefore, simplified: false, jointProtected: false, error: 'meshopt không khả dụng hoặc không giảm được' };
     var g1 = weldGeometry(compactGeometry(d1.geometry));
-    return { geometry: g1, trisBefore: trisBefore, trisAfter: triCountOfGeo(g1), simplified: true, jointProtected: false, meshoptErr: d1.err };
+    return { geometry: g1, trisBefore: trisBefore, trisAfter: triCountOfGeo(g1), simplified: triCountOfGeo(g1) < trisBefore, jointProtected: false, meshoptErr: d1.err };
   }
 
   /* Decimate 1 geometry về targetTris: weld → simplify → compact

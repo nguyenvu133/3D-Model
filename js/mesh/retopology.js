@@ -43,7 +43,15 @@
  *      gốc FBX (nếu có, xem § đường 1) được seed TRƯỚC lượt greedy.
  *      Sau gộp giữa: collapse cạnh của tris CHƯA gộp tới targetTris
  *      (mỗi collapse −2 tris, 0 quad mất; cap 2,5× cạnh trung vị +
- *      cổng pháp tuyến 60°), rồi gộp cuối nới 45°/tỉ lệ 6.
+ *      cổng pháp tuyến 60° + không chạm component <16 tris), theo
+ *      CHUNK 200 lần — sau mỗi chunk đo lại cổng độ lệch vs gốc,
+ *      chunk nào vượt thì bỏ chunk đó và dừng (giữ các chunk an toàn
+ *      trước đó), rồi gộp cuối nới 45°/tỉ lệ 6. Sau MỖI stage phá bề
+ *      mặt (decimate, từng chunk collapse) đo lại độ lệch vs gốc:
+ *      vượt cổng (p95 >3 mm hoặc max >10 mm) thì GIỮ output stage
+ *      trước + báo rõ — decimate vượt cổng thì thử lại ở target trung
+ *      gian (bisect, tối đa 3 vòng). Mesh <200 tris không bao giờ
+ *      decimate/collapse.
  *      Weld key gồm đủ attribute (position+normal+UV+skin) nên quad
  *      gộp KHÔNG BAO GIỜ vượt UV seam hay cạnh sắc — seam đã tách
  *      đỉnh từ bước weld. Quad gộp là quad HÌNH HỌC (không có edge
@@ -74,6 +82,49 @@
   var MERGE_MAX_VALENCE = 6;
   /* Tỉ lệ tris cho phép còn lại ở chỗ cong (Tripo: 10,4%). */
   var DEVIATION_SAMPLES = 2000;
+  /* --- SỬA VỠ (2026-12-04, xem docs/RETOPOLOGY.md § vỡ + REPORT phase 2) ---
+     "Vỡ" là decimate/collapse dời bề mặt hàng mm–cm khi target < ~½ tris
+     gốc (coco 47k→12k đã lệch max 72 mm) + mesh nhỏ bị chia budget theo
+     tỉ lệ rồi collapse tới 2 tris. Chặn bằng cổng đo, không bằng tin tưởng:
+     - MIN_MESH_TRIS: mesh dưới ngưỡng này KHÔNG BAO GIỜ decimate/collapse
+       (chỉ weld + gộp quad) — phụ kiện (mắt, nút, kiếm…) sống sót ở mọi target.
+     - DEV_GATE_*: sau MỖI stage phá bề mặt (decimate, từng chunk
+       collapse) đo lại độ lệch vs gốc; vượt cổng thì GIỮ output của
+       stage/chunk trước đó và báo rõ (không giao mesh hỏng trong
+       im lặng). Ngưỡng hiệu chỉnh bằng số đo thật (probe-exp):
+       decimate sạch ≤ ~6 mm max / ≤3 mm p95; decimate vỡ ≥12 mm
+       max / ≥5 mm p95; collapse cap cũ 2,5× thêm tới +10 mm.
+     - COLLAPSE_CAP_MULT: cap dài cạnh collapse 2,5× cạnh trung vị (giá trị
+       v2). Đo thật: cap 0,5× tuy gần như không thêm lệch (convert
+       2,26→2,26 mm) nhưng tốn ~5 điểm quad (convert @5000: 65,0→59,9%,
+       dưới ngưỡng nhiệm vụ ≥65%); cap 2,5× giữ nguyên quad% v2 ở chỗ
+       cổng đạt (convert @5000: 6,15 mm, p95 1,31 — trong cổng) và cổng
+       theo chunk sẽ dừng ở chỗ vỡ (lenhhosung 12,94 mm, kiem hiep
+       16,64 mm ở lượt collapse nguyên — giữ chunk an toàn thay vì
+       rollback cả). Cap là heuristic, cổng mới là giới hạn an toàn
+       thật.
+     - MIN_COMPONENT_TRIS: collapse không chạm component <16 tris (đảo rời
+       2-tri bị collapse ăn sạch 6→0 tris ở minimal repro).
+     - DECIMATE_BISECT_ROUNDS: decimate vượt cổng thì thử lại ở target trung
+       gian (trung bình nhân) tối đa 3 vòng, giữ mức giảm lớn nhất còn sạch. */
+  var MIN_MESH_TRIS = 200;
+  var DEV_GATE_MAX_MM = 10;
+  var DEV_GATE_P95_MM = 3;
+  var COLLAPSE_CAP_MULT = 2.5;
+  /* Số lần collapse tối đa mỗi chunk đo cổng (xem (b) trong
+     retopologize): chunk càng nhỏ thì dừng càng sát cổng nhưng đo
+     càng nhiều lần. 200 là đủ nhỏ so với 1.000–2.000 lần cần thiết. */
+  var COLLAPSE_CHUNK = 200;
+  var MIN_COMPONENT_TRIS = 16;
+  var DECIMATE_BISECT_ROUNDS = 3;
+  /* Lưới đều của sampleDeviation chỉ đáng tin khi mỗi tam giác ghi đủ ô:
+     tam giác span >64 ô trước đây chỉ ghi ô tâm → mẫu trên mặt nó rơi vào
+     fallback đo tới đỉnh gần nhất (sai hàng chục mm trên mesh ít tris).
+     Nâng lên 1024 ô + tìm rộng shell 2 trước fallback; mesh ≤1000 tris thì
+     brute-force toàn bộ (không lưới, không fallback). */
+  var DEVIATION_BRUTE_FORCE_MAX_TRIS = 1000;
+  var DEVIATION_GRID_SPAN_CAP = 1024;
+  var DEVIATION_SEARCH_SHELLS = 2;
 
   var Retopology = {
     lastResult: null,
@@ -636,7 +687,7 @@
     }
     if (!out) return { geometry: welded, trisBefore: trisBefore, trisAfter: triCountOfGeo(welded), simplified: false, error: 'meshopt không khả dụng hoặc không giảm được' };
     var g2 = weldGeometry(compactGeometry(out.geometry));
-    return { geometry: g2, trisBefore: trisBefore, trisAfter: triCountOfGeo(g2), simplified: true, meshoptErr: out.err };
+    return { geometry: g2, trisBefore: trisBefore, trisAfter: triCountOfGeo(g2), simplified: triCountOfGeo(g2) < trisBefore, meshoptErr: out.err };
   }
 
   /* ---------------- gộp triangle→quad (greedy, flattest-first) --------
@@ -921,6 +972,9 @@
      Cổng pháp tuyến (60°): chặn gộp 2 mặt của chi tiết mỏng 2 lớp
      (vạt áo dài — 2 đỉnh gần nhau nhưng thuộc 2 lớp pháp tuyến ngược
      nhau; cap dài cạnh KHÔNG chặn được).
+     SỬA VỠ: không collapse cạnh thuộc component <16 tris (đảo rời bị ăn
+     sạch) + tính lại normal sau khi đổi tam giác (normal cũ stale).
+     opts.minComponentTris chỉnh ngưỡng (mặc định MIN_COMPONENT_TRIS).
      Trả { geometry, tris, collapses, stopped, skippedNormal, merges } —
      merges là [r, s] từng lần collapse (chỉ số đỉnh TRƯỚC compact):
      quad kề chỉ đổi đỉnh theo map này, không mất (2 tris của quad
@@ -973,6 +1027,42 @@
     for (var ai = 0; ai < nTri0; ai++) addTriToMaps(ai);
     var quadVert = new Uint8Array(nV);
     (quadList || []).forEach(function (quad) { for (var k = 0; k < 4; k++) quadVert[quad[k]] = 1; });
+    /* Bảo vệ mảnh nhỏ (SỬA VỠ): component (liên thông theo đỉnh HOẶC vị trí
+       trùng nhau — xem dưới) nào có < minComponentTris tris thì KHÔNG
+       collapse cạnh của nó — đảo rời 2-tri bị collapse ăn sạch (6→0 tris
+       ở minimal repro), hộp 12-tri về 2 tris sau 5 lần collapse. Tính 1
+       lần ở đầu: collapse chỉ gộp đỉnh, không tách component nên kích
+       thước ban đầu là chặn trên an toàn cho cả vòng lặp. */
+    var minCompTris = (typeof opts.minComponentTris === 'number') ? opts.minComponentTris : MIN_COMPONENT_TRIS;
+    var compParent = new Int32Array(nV);
+    for (var cpi = 0; cpi < nV; cpi++) compParent[cpi] = cpi;
+    function compFind(x) { while (compParent[x] !== x) { compParent[x] = compParent[compParent[x]]; x = compParent[x]; } return x; }
+    for (var cti = 0; cti < nTri0; cti++) {
+      var ct = tris[cti];
+      var cr0 = compFind(ct[0]), cr1 = compFind(ct[1]), cr2 = compFind(ct[2]);
+      if (cr0 !== cr1) compParent[cr0] = cr1;
+      if (cr1 !== cr2) compParent[cr1] = cr2;
+    }
+    /* Gộp thêm theo VỊ TRÍ trùng nhau: các mảnh của cùng 1 bề mặt chỉ tách
+       nhau bởi UV seam / normal khác (Tripo: 1.713 component index nhưng
+       posComponents = 1) KHÔNG phải đảo rời — không được bảo vệ khỏi
+       collapse (chỉ gộp theo index thì Tripo @9500 mất 4 lần collapse,
+       quad 83,3→82,9%). Đảo rời THẬT (không chạm gì bằng vị trí) mới là
+       component nhỏ cần bảo vệ. */
+    var posKeyToVert = new Map();
+    for (var pvi = 0; pvi < nV; pvi++) {
+      var pk = px[pvi].toFixed(5) + '|' + py[pvi].toFixed(5) + '|' + pz[pvi].toFixed(5);
+      var pv = posKeyToVert.get(pk);
+      if (pv === undefined) posKeyToVert.set(pk, pvi);
+      else { var pra = compFind(pv), prb = compFind(pvi); if (pra !== prb) compParent[pra] = prb; }
+    }
+    var compTriCount = new Map();
+    var triComp = new Int32Array(nTri0);
+    for (var cti2 = 0; cti2 < nTri0; cti2++) {
+      var crc = compFind(tris[cti2][0]);
+      triComp[cti2] = crc;
+      compTriCount.set(crc, (compTriCount.get(crc) || 0) + 1);
+    }
     function edgeLen(a, b) {
       var dx = px[a] - px[b], dy = py[a] - py[b], dz = pz[a] - pz[b];
       return Math.sqrt(dx * dx + dy * dy + dz * dz);
@@ -995,6 +1085,7 @@
     edgeTris.forEach(function (ts, key) {
       if (ts.length !== 2) return;
       if (tris[ts[0]][3] !== 1 || tris[ts[1]][3] !== 1) return;
+      if ((compTriCount.get(triComp[ts[0]]) || 0) < minCompTris) return; /* mảnh nhỏ: không collapse */
       var parts = key.split('_');
       var a = +parts[0], b = +parts[1];
       if (protectedVerts && (protectedVerts.has(a) || protectedVerts.has(b))) return;
@@ -1003,6 +1094,11 @@
     var collapses = 0;
     var stopped = 'target-reached';
     var skippedNormal = 0;
+    /* Giới hạn số lần collapse mỗi lần gọi (opts.maxCollapses): pipeline
+       collapse theo chunk (xem retopologize) — đo cổng độ lệch sau mỗi
+       chunk thay vì làm hết rồi mới đo (làm hết rồi rollback thì mất cả
+       nghìn lần collapse tốt chỉ vì vài lần cuối vượt cổng). */
+    var maxCollapses = (typeof opts.maxCollapses === 'number' && opts.maxCollapses >= 0) ? opts.maxCollapses : Infinity;
     var merges = []; /* [r, s] từng lần collapse r→s — để kiểm chứng/khôi phục: quad kề chỉ đổi đỉnh theo map này, không mất. */
     function avgNormalAround(v, excludeT1, excludeT2) {
       var nx = 0, ny = 0, nz = 0;
@@ -1031,6 +1127,7 @@
       return common === 2;
     }
     while (aliveTris > targetTris) {
+      if (collapses >= maxCollapses) { stopped = 'max-collapses'; break; }
       if (!cands.length) { stopped = 'no-candidates'; break; }
       var maxLen = opts.maxCollapseLen || Infinity;
       var bi = -1, bl = Infinity;
@@ -1096,6 +1193,7 @@
       checkTris.forEach(function (ti6) {
         var t6 = tris[ti6];
         if (t6[3] !== 1) return;
+        if ((compTriCount.get(triComp[ti6]) || 0) < minCompTris) return; /* mảnh nhỏ: không collapse */
         for (var k6 = 0; k6 < 3; k6++) {
           var u = t6[k6], v = t6[(k6 + 1) % 3];
           var ek = u < v ? u + '_' + v : v + '_' + u;
@@ -1127,6 +1225,11 @@
     var g2 = new THREE.BufferGeometry();
     Object.keys(geo.attributes).forEach(function (name) { g2.setAttribute(name, geo.attributes[name].clone()); });
     g2.setIndex(new THREE.BufferAttribute(new Uint32Array(newIdx), 1));
+    /* Tính lại normal cho lưới mới (SỬA VỠ): normal cũ là của tam giác cũ
+       (stale) nên đếm flipped tris sau collapse bị sai + render tối sai
+       hướng ở vùng đã collapse. Cùng cách decimate đã làm. */
+    if (g2.attributes.normal) g2.deleteAttribute('normal');
+    g2.computeVertexNormals();
     g2.computeBoundingBox(); g2.computeBoundingSphere();
     var g3 = compactGeometry(g2);
     return { geometry: g3, tris: Math.floor(newIdx.length / 3), collapses: collapses, stopped: stopped, skippedNormal: skippedNormal, merges: merges };
@@ -1211,10 +1314,11 @@
   /* ---------------- độ lệch bề mặt (lấy mẫu có seed) ----------------
      Lấy K điểm trên bề mặt GỐC (theo diện tích, RNG seed cố định),
      đo khoảng cách tới bề mặt MỚI qua lưới đều (cell = diag/24).
-     Trả { max, mean, p95, unit:'mm', samples, fallbacks } — fallbacks
-     là số mẫu phải đo tới đỉnh gần nhất thay vì mặt (khi ô lưới
-     trống); >5% thì số liệu chỉ là xấp xỉ, báo rõ. mmPerUnit xem
-     sampleDeviation (tham số thứ 4). */
+     Trả { max, mean, p95, unit:'mm', samples, fallbacks, hist,
+     fracOver2, fracOver5, bruteForce } — fallbacks là số mẫu phải đo
+     tới đỉnh gần nhất thay vì mặt (khi ô lưới trống); >5% thì số liệu
+     chỉ là xấp xỉ, báo rõ. Mesh ≤1000 tris thì brute-force (fallbacks
+     luôn 0). mmPerUnit xem sampleDeviation (tham số thứ 4). */
   function pointTriDistance(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
     /* Closest point on triangle (Ericson) — trả khoảng cách. */
     var abx = bx - ax, aby = by - ay, abz = bz - az;
@@ -1277,7 +1381,10 @@
     var oTri = oIdx ? Math.floor(oIdx.length / 3) : Math.floor(oPos.count / 3);
     var nTri = nIdx ? Math.floor(nIdx.length / 3) : Math.floor(nPos.count / 3);
     if (!oTri || !nTri) return null;
-    /* Bbox + lưới đều trên mesh MỚI. */
+    /* Bbox + lưới đều trên mesh MỚI. Mesh ít tris (≤1000): brute-force toàn
+       bộ tam giác cho mỗi mẫu — không lưới, không fallback, số đo chính xác
+       tuyệt đối (mesh nhỏ là nơi lưới đều báo số giả 66–274 mm). */
+    var bruteForce = nTri <= DEVIATION_BRUTE_FORCE_MAX_TRIS;
     var minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     for (var vi = 0; vi < nPos.count; vi++) {
       var vx = nPos.getX(vi), vy = nPos.getY(vi), vz = nPos.getZ(vi);
@@ -1290,6 +1397,7 @@
     function cellKey(x, y, z) { return Math.floor((x - minX) / cell) + ',' + Math.floor((y - minY) / cell) + ',' + Math.floor((z - minZ) / cell); }
     var grid = new Map();
     function nTriVert(t, k) { return nIdx ? nIdx[t * 3 + k] : t * 3 + k; }
+    if (!bruteForce) {
     for (var t = 0; t < nTri; t++) {
       var tminX = Infinity, tminY = Infinity, tminZ = Infinity, tmaxX = -Infinity, tmaxY = -Infinity, tmaxZ = -Infinity;
       for (var k = 0; k < 3; k++) {
@@ -1303,7 +1411,7 @@
       var iy0 = Math.floor((tminY - minY) / cell), iy1 = Math.floor((tmaxY - minY) / cell);
       var iz0 = Math.floor((tminZ - minZ) / cell), iz1 = Math.floor((tmaxZ - minZ) / cell);
       var span = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1);
-      if (span > 64) { /* tam giác quá lớn so với cell: chỉ ghi ô tâm */
+      if (span > DEVIATION_GRID_SPAN_CAP) { /* tam giác quá lớn so với cell: chỉ ghi ô tâm */
         var ck = cellKey((tminX + tmaxX) / 2, (tminY + tmaxY) / 2, (tminZ + tmaxZ) / 2);
         var arr = grid.get(ck); if (!arr) { arr = []; grid.set(ck, arr); }
         arr.push(t);
@@ -1314,6 +1422,7 @@
         var ga = grid.get(gk); if (!ga) { ga = []; grid.set(gk, ga); }
         ga.push(t);
       }
+    }
     }
     /* Diện tích từng tam giác gốc (lấy mẫu theo diện tích). */
     var areas = new Float64Array(oTri);
@@ -1331,13 +1440,25 @@
       areas[t4] = ar; totalArea += ar;
     }
     if (totalArea <= 0) return null;
+    /* Tổng tiền tố diện tích + tìm nhị phân: chọn tam giác theo diện tích
+       trong O(log n) thay vì quét tuyến tính O(n) mỗi mẫu — mesh 1,9M tris
+       thì quét tuyến tính là 2000 mẫu × ~1M lần cộng dồn (đo lệch tốn
+       hàng chục giây, và cổng đo gọi sampleDeviation nhiều lần/mesh).
+       Cộng dồn theo đúng thứ tự quét cũ nên kết quả chọn giống hệt. */
+    var prefix = new Float64Array(oTri + 1);
+    for (var t5 = 0; t5 < oTri; t5++) prefix[t5 + 1] = prefix[t5] + areas[t5];
     var rng = mulberry32(12345);
     var dists = new Float64Array(K);
     var fallbacks = 0;
     for (var s = 0; s < K; s++) {
       /* Chọn tam giác theo diện tích + điểm barycentric ngẫu nhiên. */
-      var r = rng() * totalArea, acc = 0, ti = 0;
-      for (var t5 = 0; t5 < oTri; t5++) { acc += areas[t5]; if (acc >= r) { ti = t5; break; } }
+      var r = rng() * totalArea, ti = oTri - 1;
+      var lo = 0, hi = oTri - 1;
+      while (lo <= hi) {
+        var mid = (lo + hi) >> 1;
+        if (prefix[mid + 1] >= r) { ti = mid; hi = mid - 1; }
+        else lo = mid + 1;
+      }
       var r1 = rng(), r2 = rng();
       if (r1 + r2 > 1) { r1 = 1 - r1; r2 = 1 - r2; }
       var r3 = 1 - r1 - r2;
@@ -1345,11 +1466,22 @@
       var px = r1 * oPos.getX(b0) + r2 * oPos.getX(b1) + r3 * oPos.getX(b2);
       var py = r1 * oPos.getY(b0) + r2 * oPos.getY(b1) + r3 * oPos.getY(b2);
       var pz = r1 * oPos.getZ(b0) + r2 * oPos.getZ(b1) + r3 * oPos.getZ(b2);
-      /* Tìm tam giác mới gần nhất: ô của điểm + 26 ô kề. */
+      /* Tìm tam giác mới gần nhất: brute-force toàn bộ (mesh nhỏ) hoặc
+         ô của điểm + các shell kề (mesh lớn). */
       var best = Infinity;
+      if (bruteForce) {
+        for (var bt = 0; bt < nTri; bt++) {
+          var b0 = nTriVert(bt, 0), b1 = nTriVert(bt, 1), b2 = nTriVert(bt, 2);
+          var bd = pointTriDistance(px, py, pz,
+            nPos.getX(b0), nPos.getY(b0), nPos.getZ(b0),
+            nPos.getX(b1), nPos.getY(b1), nPos.getZ(b1),
+            nPos.getX(b2), nPos.getY(b2), nPos.getZ(b2));
+          if (bd < best) best = bd;
+        }
+      } else {
       var cx0 = Math.floor((px - minX) / cell), cy0 = Math.floor((py - minY) / cell), cz0 = Math.floor((pz - minZ) / cell);
       var checked = {};
-      for (var shell = 0; shell <= 1 && best === Infinity; shell++) {
+      for (var shell = 0; shell <= DEVIATION_SEARCH_SHELLS && best === Infinity; shell++) {
         for (var dx = -shell; dx <= shell; dx++) for (var dy = -shell; dy <= shell; dy++) for (var dz = -shell; dz <= shell; dz++) {
           if (shell === 1 && dx === 0 && dy === 0 && dz === 0) continue;
           var kk = (cx0 + dx) + ',' + (cy0 + dy) + ',' + (cz0 + dz);
@@ -1368,6 +1500,7 @@
           }
         }
       }
+      }
       if (best === Infinity) {
         /* Fallback: khoảng cách tới đỉnh mới gần nhất (lấy mẫu thưa). */
         fallbacks++;
@@ -1382,11 +1515,116 @@
     }
     var sorted = Array.prototype.slice.call(dists).sort(function (a, b) { return a - b; });
     var sum = 0, mx = 0;
-    for (var s2 = 0; s2 < K; s2++) { sum += dists[s2]; if (dists[s2] > mx) mx = dists[s2]; }
+    /* Histogram lệch (mm): cổng độ lệch + báo cáo dùng nó thay cho 1 số max
+       duy nhất — max 1 mẫu không nói được bao nhiêu % bề mặt hỏng. */
+    var hist = [0, 0, 0, 0, 0, 0]; /* ≤0,5 · 0,5–2 · 2–5 · 5–10 · 10–20 · >20 mm */
+    var over2 = 0, over5 = 0;
+    for (var s2 = 0; s2 < K; s2++) {
+      sum += dists[s2]; if (dists[s2] > mx) mx = dists[s2];
+      var dmm = dists[s2] * mm;
+      if (dmm <= 0.5) hist[0]++;
+      else if (dmm <= 2) hist[1]++;
+      else if (dmm <= 5) hist[2]++;
+      else if (dmm <= 10) hist[3]++;
+      else if (dmm <= 20) hist[4]++;
+      else hist[5]++;
+      if (dmm > 2) over2++;
+      if (dmm > 5) over5++;
+    }
     return {
       max: mx * mm, mean: sum / K * mm, p95: sorted[Math.min(K - 1, Math.floor(K * 0.95))] * mm,
       unit: 'mm', samples: K, fallbacks: fallbacks,
-      approximate: fallbacks > K * 0.05
+      approximate: fallbacks > K * 0.05,
+      hist: hist, fracOver2: over2 / K, fracOver5: over5 / K,
+      bruteForce: bruteForce
+    };
+  }
+
+  /* ---------------- cổng độ lệch (SỬA VỠ) ----------------
+     Một stage chỉ được "đạt" khi bề mặt sau stage vẫn gần gốc:
+     p95 ≤ DEV_GATE_P95_MM và max ≤ DEV_GATE_MAX_MM. Ngưỡng hiệu chỉnh
+     bằng số đo thật (probe-exp): stage sạch có max ≤ ~6 mm / p95 ≤3 mm;
+     stage vỡ có max ≥12 mm / p95 ≥5 mm. Khi số đo là xấp xỉ
+     (fallbacks >5% — không nên xảy ra sau khi sửa sampler) thì bỏ qua
+     max (dễ bị fallback thổi phồng) và chỉ cổng bằng p95. Đo lỗi
+     (dev null) thì cho qua — không chặn pipeline vì lỗi đo, nhưng ghi
+     rõ dev là null trong kết quả. Trả { pass, reason }. */
+  function deviationGate(dev) {
+    if (!dev) return { pass: true, reason: 'no-measurement' };
+    if (typeof dev.p95 !== 'number' || !(dev.p95 >= 0)) return { pass: true, reason: 'no-measurement' };
+    if (dev.p95 > DEV_GATE_P95_MM) return { pass: false, reason: 'p95 ' + dev.p95.toFixed(2) + ' mm > ' + DEV_GATE_P95_MM + ' mm' };
+    if (!dev.approximate && typeof dev.max === 'number' && dev.max > DEV_GATE_MAX_MM) {
+      return { pass: false, reason: 'max ' + dev.max.toFixed(2) + ' mm > ' + DEV_GATE_MAX_MM + ' mm' };
+    }
+    return { pass: true, reason: 'ok' };
+  }
+
+  /* Decimate có cổng + leo thang ngược (bisect): thử thẳng tới targetTris
+     trước; nếu cổng độ lệch (đo vs geometry GỐC) không đạt thì thử lại ở
+     target trung gian (trung bình nhân giữa mức sạch nhất và mức hỏng
+     nhất), tối đa DECIMATE_BISECT_ROUNDS vòng, và giữ mức giảm LỚN NHẤT
+     còn sạch. Không có mức nào sạch ngoài gốc thì trả geometry gốc đã weld
+     (chỉ gộp quad, lệch 0). Mỗi vòng decimate lại TỪ geometry gốc (không
+     decimate nối tiếp — tránh cộng dồn sai số). Trả như decimateOne +
+     { gated, gateReason, attempts:[{targetTris, trisAfter, dev, gate}] }.
+     origGeo = geometry gốc (chưa weld/decimate) để đo lệch; mmPerUnit =
+     số mm trên 1 đơn vị tọa độ (10 nếu file cm, 1000 nếu file m). */
+  function decimateGated(geo, targetTris, opts, origGeo, mmPerUnit) {
+    opts = opts || {};
+    var trisBefore = triCountOfGeo(geo);
+    function measure(g) {
+      if (!origGeo || !g) return null;
+      try { return sampleDeviation(origGeo, g, opts.deviationSamples || DEVIATION_SAMPLES, mmPerUnit); }
+      catch (e) { return null; }
+    }
+    function attempt(target) {
+      var d = decimateOne(geo, target, opts);
+      if (!d) return null;
+      var dev = measure(d.geometry);
+      var gate = deviationGate(dev);
+      return { d: d, dev: dev, gate: gate, targetTris: target };
+    }
+    if (trisBefore <= 0) return null;
+    if (trisBefore <= targetTris) {
+      var gw = weldGeometry(geo);
+      return { geometry: gw, trisBefore: trisBefore, trisAfter: triCountOfGeo(gw), simplified: false, gated: false, gateReason: 'no-reduction-needed', attempts: [] };
+    }
+    var attempts = [];
+    var first = attempt(targetTris);
+    if (!first) return null;
+    attempts.push({ targetTris: first.targetTris, trisAfter: first.d.trisAfter, dev: first.dev, gate: first.gate });
+    if (first.gate.pass) {
+      return { geometry: first.d.geometry, trisBefore: first.d.trisBefore, trisAfter: first.d.trisAfter, simplified: first.d.simplified, jointProtected: first.d.jointProtected, gated: false, gateReason: 'ok', decimateDev: first.dev, attempts: attempts };
+    }
+    /* Vòng 1 hỏng: leo thang ngược. goodTris = mức sạch nhất (bắt đầu là
+       gốc, lệch 0); badTris = mức hỏng nhất (trisAfter của lần hỏng). */
+    var goodTris = trisBefore, badTris = first.d.trisAfter;
+    var bestGeo = weldGeometry(geo);
+    var bestTris = triCountOfGeo(bestGeo);
+    var bestSimplified = false;
+    var lastReason = first.gate.reason;
+    for (var round = 0; round < DECIMATE_BISECT_ROUNDS; round++) {
+      if (badTris <= 0 || goodTris <= badTris) break;
+      var mid = Math.floor(Math.sqrt(goodTris * badTris));
+      if (mid >= goodTris || mid <= badTris) break;
+      if (goodTris - mid < Math.max(10, goodTris * 0.05)) break; /* tiến thêm không đáng */
+      var a = attempt(mid);
+      if (!a) break;
+      attempts.push({ targetTris: a.targetTris, trisAfter: a.d.trisAfter, dev: a.dev, gate: a.gate });
+      lastReason = a.gate.reason;
+      if (a.d.trisAfter >= goodTris) break; /* meshopt không giảm thêm được */
+      if (a.gate.pass) {
+        goodTris = a.d.trisAfter;
+        bestGeo = a.d.geometry; bestTris = a.d.trisAfter; bestSimplified = a.d.simplified;
+      } else {
+        badTris = a.d.trisAfter;
+      }
+    }
+    return {
+      geometry: bestGeo, trisBefore: trisBefore, trisAfter: bestTris,
+      simplified: bestSimplified, gated: true,
+      gateReason: 'target ' + targetTris + ' tris lệch quá cổng (' + lastReason + ') — giữ mức sạch nhất ' + bestTris + ' tris',
+      decimateDev: measure(bestGeo), attempts: attempts
     };
   }
 
@@ -1444,7 +1682,8 @@
      lượt greedy; không có sizes (GLB, FBX ASCII, parse lỗi) thì
      chạy đúng đường cũ.
      ĐƯỜNG 2+3: decimate tới T_mid = 1,2× targetTris → gộp giữa V1b
-     → collapse tris-only tới targetTris → gộp cuối 45°/6 (V1b).
+     → collapse tris-only theo chunk (200 lần, có cổng độ lệch) →
+     gộp cuối 45°/6 (V1b).
      onProgress(pct, msg): 0–100. cancelFlag: { cancelled:true }
      thì dừng giữa các bước, trả { ok:false, cancelled:true }.
      KHÔNG sửa model gốc — mọi bước chạy trên bản clone. */
@@ -1511,6 +1750,11 @@
         });
         if (isFinite(minY) && isFinite(maxY) && maxY > minY) H_local = maxY - minY;
       } catch (e) {}
+      /* Đơn vị độ dài (dùng cho cổng độ lệch + đo cuối): file mét
+         (H_local≈1–2) → 1000 mm/đơn vị; file cm (H_local≈100) → 10.
+         Tính 1 lần ở đây (trước vòng per-mesh) để cổng decimate/collapse
+         dùng cùng đơn vị với đo cuối. */
+      var mmPerUnit = (H_local > 10) ? 10 : 1000;
       if (protectJoints && AD && typeof AD.jointPositions === 'function') {
         try {
           var hasBones = false;
@@ -1536,16 +1780,32 @@
         } catch (e) { joints = []; }
       }
       var jointRadius = 0.06 * H_world;
-      /* Chia target tris theo tỉ lệ face từng mesh. */
+      /* Chia target tris theo tỉ lệ face từng mesh — NHƯNG mesh nhỏ
+         (<MIN_MESH_TRIS tris) KHÔNG bị chia budget: chúng giữ nguyên số
+         tris gốc (share = tris gốc, không decimate/collapse — xem § sửa
+         vỡ: mesh 12 tris từng bị chia 2 tris ở MỌI target rồi collapse
+         tới 2 tris). Budget targetTris chỉ chia cho mesh lớn, theo tỉ lệ
+         tris giữa các mesh lớn với nhau. */
       var perMesh = [];
-      var done = 0;
+      var bigTotal = 0, bigCount = 0;
+      meshes.forEach(function (m) {
+        var f0 = triCountOfGeo(m.geometry);
+        if (f0 >= MIN_MESH_TRIS) { bigTotal += f0; bigCount++; }
+      });
+      var doneBig = 0, bigSeen = 0;
       meshes.forEach(function (m, i) {
         var f = triCountOfGeo(m.geometry);
-        var share = (i === meshes.length - 1)
-          ? Math.max(1, targetTris - done)
-          : Math.max(1, Math.floor(targetTris * f / Math.max(1, before.tris)));
-        perMesh.push({ mesh: m, orig: origMeshes[i] || null, trisBefore: f, trisTarget: share });
-        done += share;
+        var share;
+        if (f < MIN_MESH_TRIS) {
+          share = f; /* mesh nhỏ: giữ nguyên, không giảm */
+        } else if (bigCount <= 0) {
+          share = f;
+        } else {
+          bigSeen++;
+          if (bigSeen === bigCount) share = Math.max(1, targetTris - doneBig);
+          else { share = Math.max(1, Math.floor(targetTris * f / Math.max(1, bigTotal))); doneBig += share; }
+        }
+        perMesh.push({ mesh: m, orig: origMeshes[i] || null, trisBefore: f, trisTarget: share, smallMesh: f < MIN_MESH_TRIS });
       });
       var chain = Promise.resolve();
       var results = [];
@@ -1556,6 +1816,14 @@
           return yieldTick().then(function () {
             if (isCancelled()) return null;
             var pm = perMesh[mi];
+            /* Đo lệch vs geometry GỐC của mesh này — cùng 1 hàm cho cổng
+               sau decimate/từng chunk collapse và đo cuối (cùng đơn vị mm).
+               m.geometry được gán lại qua các bước nên đọc tại lúc gọi. */
+            function devVsOrig() {
+              if (!pm.orig || !pm.orig.geometry) return null;
+              try { return sampleDeviation(pm.orig.geometry, m.geometry, opts.deviationSamples || DEVIATION_SAMPLES, mmPerUnit); }
+              catch (e) { return null; }
+            }
             var geo = m.geometry;
             var morphSkip = !!(geo.morphAttributes && Object.keys(geo.morphAttributes).length);
             if (morphSkip) {
@@ -1620,11 +1888,24 @@
                decimateOne chỉ weld. */
             var seedDeg = (typeof opts.seedMaxAngleDeg === 'number') ? opts.seedMaxAngleDeg : 45;
             var Tmid = Math.floor(pm.trisTarget * 1.2);
-            var d = decimateOne(geoForDecimate, Tmid, {
-              modelH: H_local, targetError: undefined,
-              joints: (protectJoints && joints.length) ? joints : null,
-              jointRadius: jointRadius, matrixWorld: m.matrixWorld
-            });
+            /* Mesh nhỏ: KHÔNG decimate (giữ nguyên tris, chỉ weld để gộp
+               quad). decimateGated cũng không được gọi: budget chia theo
+               tỉ lệ từng cho mesh 12 tris chỉ 2 tris ở mọi target. */
+            var d;
+            if (pm.smallMesh) {
+              var gwSmall = weldGeometry(geoForDecimate);
+              d = { geometry: gwSmall, trisBefore: pm.trisBefore, trisAfter: triCountOfGeo(gwSmall), simplified: false, gated: false, gateReason: 'small-mesh-kept', attempts: [] };
+            } else {
+              /* Decimate có cổng độ lệch + leo thang ngược (xem
+                 decimateGated): vượt cổng thì giữ mức giảm lớn nhất còn
+                 sạch thay vì giao mesh hỏng. */
+              d = decimateGated(geoForDecimate, Tmid, {
+                modelH: H_local, targetError: undefined,
+                joints: (protectJoints && joints.length) ? joints : null,
+                jointRadius: jointRadius, matrixWorld: m.matrixWorld,
+                deviationSamples: opts.deviationSamples
+              }, pm.orig ? pm.orig.geometry : null, mmPerUnit);
+            }
             if (!d) {
               results.push({ mesh: m.name || ('mesh' + mi), skipped: 'decimate-null', trisBefore: pm.trisBefore, trisAfter: pm.trisBefore });
               return null;
@@ -1659,28 +1940,51 @@
             var collapseInfo = null;
             var jm = jointMasks(m.geometry, m, joints, jointRadius);
             if (triCountOfGeo(m.geometry) > pm.trisTarget) {
-              /* (a) gộp giữa — ngưỡng CHẶT theo surfaceType, chấm V1b. */
-              mg = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: origSeeds, seedMaxAngleDeg: seedDeg });
-              /* (b) collapse tris-only tới targetTris (cap 2,5× cạnh
-                 trung vị + cổng pháp tuyến 60°). */
-              var med = medianEdge(m.geometry);
-              var col = collapseTrisOnly(m.geometry, mg.quadList, pm.trisTarget, { protectedVerts: jm.protVerts, maxCollapseLen: 2.5 * med, maxNormalAngleDeg: 60 });
-              collapseInfo = { collapses: col.collapses, stopped: col.stopped, tris: col.tris, medianEdge: med, skippedNormal: col.skippedNormal };
-              m.geometry = col.geometry;
-              if (triCountOfGeo(m.geometry) > pm.trisTarget * 1.10) {
-                /* Finish: gộp lại rồi collapse tiếp với cap 3× (chỉ khi
-                   còn thừa >10% — NGOÀI dung sai ±10% của module).
-                   Đo ở vòng 2 (probe-finish.js): finish KHÔNG đáng khi
-                   chỉ thừa vài % — cap 6× đổi −3,7% tris lấy +116% lệch
-                   max (6,15→13,29 mm) và còn mất vài quad; cap 3× vừa
-                   đủ kéo về gần target mà lệch chỉ ~8,5 mm. */
-                jm = jointMasks(m.geometry, m, joints, jointRadius);
-                var mgF = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: remapOrigSeeds(), seedMaxAngleDeg: seedDeg });
-                var med2 = medianEdge(m.geometry);
-                var col2 = collapseTrisOnly(m.geometry, mgF.quadList, pm.trisTarget, { protectedVerts: jm.protVerts, maxCollapseLen: 3 * med2, maxNormalAngleDeg: 60 });
-                collapseInfo.finish = { collapses: col2.collapses, stopped: col2.stopped, tris: col2.tris };
-                m.geometry = col2.geometry;
+              /* (b) collapse tris-only theo CHUNK (200 lần/chunk) tới
+                 targetTris. Mỗi chunk: gộp giữa V1b (ngưỡng CHẶT theo
+                 surfaceType) → collapse cap 2,5× cạnh trung vị + cổng
+                 pháp tuyến 60° → ĐO CỔNG độ lệch so với gốc. Chunk nào
+                 vượt cổng thì BỎ CHUNK ĐÓ và DỪNG, giữ các chunk trước
+                 (đã đo là an toàn) — làm hết rồi rollback cả thì mất cả
+                 nghìn lần collapse tốt chỉ vì vài lần cuối vượt cổng
+                 (lenhhosung @5000: 49,0% quad khi rollback cả → ~53%
+                 khi giữ chunk an toàn; kiem hiep @5000: 43,5% → ~47%).
+                 Collapse lấy cạnh NGẮN nhất trước nên các chunk đầu là
+                 cạnh ngắn nhất — an toàn nhất. */
+              var curGeo = m.geometry;
+              collapseInfo = { collapses: 0, stopped: 'target-reached', tris: triCountOfGeo(curGeo), medianEdge: medianEdge(curGeo), chunks: 0, gated: false, gateReason: null };
+              while (triCountOfGeo(curGeo) > pm.trisTarget) {
+                jm = jointMasks(curGeo, m, joints, jointRadius);
+                var mgC = mergeQuads(curGeo, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: remapOrigSeeds(), seedMaxAngleDeg: seedDeg });
+                var medC = medianEdge(curGeo);
+                var colC = collapseTrisOnly(curGeo, mgC.quadList, Math.max(pm.trisTarget, triCountOfGeo(curGeo) - 2 * COLLAPSE_CHUNK), { protectedVerts: jm.protVerts, maxCollapseLen: COLLAPSE_CAP_MULT * medC, maxNormalAngleDeg: 60, maxCollapses: COLLAPSE_CHUNK });
+                if (colC.collapses === 0) { collapseInfo.stopped = colC.stopped; break; }
+                /* Đo cổng trên geometry sau chunk (devVsOrig đọc
+                   m.geometry nên gán tạm rồi khôi phục nếu vượt). */
+                var prevGeo = m.geometry;
+                m.geometry = colC.geometry;
+                var gateC = deviationGate(devVsOrig());
+                collapseInfo.chunks++;
+                if (!gateC.pass) {
+                  m.geometry = prevGeo;
+                  collapseInfo.gated = true;
+                  collapseInfo.gateReason = gateC.reason;
+                  collapseInfo.stopped = colC.stopped;
+                  break;
+                }
+                curGeo = colC.geometry;
+                collapseInfo.collapses += colC.collapses;
+                collapseInfo.tris = colC.tris;
+                collapseInfo.stopped = colC.stopped;
+                /* KHÔNG break khi chunk báo 'target-reached': target của
+                   chunk chỉ là bàn đạp (curTris − 400) — target THẬT
+                   (pm.trisTarget) có thể còn xa; điều kiện while ở đầu
+                   vòng sẽ dừng đúng lúc khi đã tới target thật. (Bug vòng
+                   trước: break ở đây khiến mọi mesh chỉ collapse đúng
+                   1 chunk 200 lần — convert @5000 tụt 65,0→61,4%.) */
+                if (collapseInfo.chunks >= 100) break;
               }
+              m.geometry = curGeo;
               /* (c) gộp cuối — ngưỡng NỚI 45°/tỉ lệ 6, chấm V1b. */
               jm = jointMasks(m.geometry, m, joints, jointRadius);
               mg = mergeQuads(m.geometry, { surfaceType: surfaceType, mergeScore: 'v1b', protectJoints: protectJoints, jointTriangles: jm.jointTri, originalQuads: remapOrigSeeds(), seedMaxAngleDeg: seedDeg, maxAngleDeg: 45, maxAspect: 6 });
@@ -1694,20 +1998,15 @@
             untagPidGeometry(m.geometry);
             var uvCheck = verifyUV(m.geometry);
             var skinCheck = verifySkin(m);
-            var dev = null;
-            if (pm.orig && pm.orig.geometry) {
-              /* Đơn vị độ dài của model: file mét (H_local≈1–2) →
-                 1000 mm/đơn vị; file cm (H_local≈100) → 10 mm/đơn vị.
-                 Dùng H_local (geometry), KHÔNG dùng H_world (studio
-                 normalize model về 2,0 m bằng scale ở root). */
-              var mmPerUnit = (H_local > 10) ? 10 : 1000;
-              try { dev = sampleDeviation(pm.orig.geometry, m.geometry, opts.deviationSamples || DEVIATION_SAMPLES, mmPerUnit); } catch (e) { dev = null; }
-            }
+            var dev = devVsOrig(); /* đo cuối vs gốc (mmPerUnit tính ở đầu, theo H_local) */
             results.push({
               mesh: m.name || ('mesh' + mi),
               trisBefore: d.trisBefore, trisAfter: d.trisAfter,
               vertsAfter: m.geometry.attributes.position.count,
               simplified: d.simplified, jointProtected: !!d.jointProtected,
+              smallMeshKept: !!pm.smallMesh,
+              decimateGated: !!d.gated, decimateGateReason: d.gateReason || null,
+              decimateAttempts: d.attempts || null, decimateDev: d.decimateDev || null,
               quads: mg.quads, trisLeft: mg.tris, quadRatio: mg.quadRatio,
               maxValence: mg.maxValence, skippedMerge: mg.skipped,
               origQuadsTotal: origPairs ? origPairs.pairs.length : 0,
@@ -1727,17 +2026,29 @@
         prog(88, 'Đo tổng kết…');
         return yieldTick().then(function () {
           var after = Retopology.measure(clone);
-          var devMax = 0, devMean = 0, devP95 = 0, devN = 0, devApprox = false;
+          var devMax = 0, devMaxApprox = 0, devMean = 0, devP95 = 0, devN = 0, devApprox = false;
+          var warnings = [];
           results.forEach(function (r) {
             if (r.deviation) {
               devN++;
-              if (r.deviation.max > devMax) devMax = r.deviation.max;
+              /* Mesh đo xấp xỉ (fallbacks >5%) không được át max toàn cục
+                 bằng số giả (từng báo 274 mm trên mesh 12 tris không hề
+                 dời đỉnh) — max chỉ lấy từ mesh đo chắc; nếu tất cả đều
+                 xấp xỉ thì mới dùng max của chúng. */
+              if (r.deviation.approximate) {
+                if (r.deviation.max > devMaxApprox) devMaxApprox = r.deviation.max;
+              } else if (r.deviation.max > devMax) devMax = r.deviation.max;
               devMean += r.deviation.mean;
               if (r.deviation.p95 > devP95) devP95 = r.deviation.p95;
               if (r.deviation.approximate) devApprox = true;
             }
+            if (r.smallMeshKept) warnings.push('Mesh "' + r.mesh + '" nhỏ (' + fmtInt(r.trisBefore) + ' tris) — giữ nguyên, không giảm (phụ kiện).');
+            if (r.decimateGated) warnings.push('Mesh "' + r.mesh + '": ' + (r.decimateGateReason || 'decimate vượt cổng độ lệch') + ' — thử target cao hơn.');
+            if (r.collapse && r.collapse.gated) warnings.push('Mesh "' + r.mesh + '": collapse vượt cổng độ lệch (' + (r.collapse.gateReason || '?') + ') — đã giữ ' + fmtInt(r.collapse.chunks || 0) + ' chunk an toàn (' + fmtInt(r.collapse.tris) + ' tris), bỏ chunk vượt cổng.');
           });
+          if (devN && devMax === 0 && devMaxApprox > 0) devMax = devMaxApprox;
           if (devN) devMean /= devN;
+          if (after.tris > targetTris * 1.10) warnings.push('Chưa đạt target ' + fmtInt(targetQuads) + ' quads (' + fmtInt(targetTris) + ' tris): còn ' + fmtInt(after.tris) + ' tris — target quá thấp cho file này, bề mặt sẽ vỡ nếu ép thêm. Thử target ' + fmtInt(Math.ceil(after.tris / 2 / 500) * 500) + ' quads trở lên.');
           var t1 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
           var res = {
             ok: true, clone: clone, sourceRoot: root,
@@ -1745,6 +2056,7 @@
             targetQuads: targetQuads, targetTris: targetTris,
             surfaceType: surfaceType, protectJoints: protectJoints,
             perMesh: results,
+            warnings: warnings,
             deviation: { max: devMax, mean: devMean, p95: devP95, meshes: devN, approximate: devApprox },
             ms: Math.round(t1 - t0)
           };
@@ -1862,12 +2174,19 @@
       var uv = r.uv ? (r.uv.hasUV ? (r.uv.countMatch && r.uv.inRange01 ? 'giữ ✓' : 'KIỂM TRA!') : 'không có') : '—';
       var seedNote = (r.origQuadsTotal > 0) ? ' · seed ' + fmtInt(r.origQuadsSeeded || 0) + '/' + fmtInt(r.origQuadsTotal) : '';
       var colNote = (r.collapse && r.collapse.collapses) ? ' · collapse ' + fmtInt(r.collapse.collapses) : '';
-      rows += '<tr><td>' + r.mesh + '</td><td>' + fmtInt(r.trisBefore) + '</td><td>' + fmtInt(r.trisAfter) + '</td><td>' + fmtInt(r.quads) + ' (' + pct(r.quadRatio) + ')' + seedNote + colNote + '</td><td>' + uv + '</td><td>' + skin + '</td><td>' + dev + '</td></tr>';
+      var gateNote = '';
+      if (r.smallMeshKept) gateNote += ' · giữ nguyên (mesh nhỏ)';
+      if (r.decimateGated) gateNote += ' · cổng decimate';
+      if (r.collapse && r.collapse.gated) gateNote += ' · cổng collapse';
+      rows += '<tr><td>' + r.mesh + '</td><td>' + fmtInt(r.trisBefore) + '</td><td>' + fmtInt(r.trisAfter) + '</td><td>' + fmtInt(r.quads) + ' (' + pct(r.quadRatio) + ')' + seedNote + colNote + gateNote + '</td><td>' + uv + '</td><td>' + skin + '</td><td>' + dev + '</td></tr>';
     });
     var warn = '';
     if (a.quadRatio < 0.5) warn += '<p style="color:#f0a35e">⚠ Tỉ lệ quad dưới 50% — mesh này nhiều chỗ cong/giao nhau nên quad gộp được ít; thử tăng số quad mục tiêu hoặc chấp nhận tris ở chỗ cong (Tripo cũng để ~10% tris).</p>';
     if (res.deviation && res.deviation.max > 10) warn += '<p style="color:#f0a35e">⚠ Độ lệch bề mặt max ' + fmtMm(res.deviation.max) + ' (&gt;10 mm) — chi tiết mỏng có thể đã mất; thử tăng số quad mục tiêu.</p>';
     if (a.morphMeshes) warn += '<p style="color:#f0a35e">⚠ Có ' + a.morphMeshes + ' mesh morph-target — đã BỎ QUA (không decimate để tránh hỏng morph).</p>';
+    if (res.warnings && res.warnings.length) {
+      res.warnings.forEach(function (w) { warn += '<p style="color:#f0a35e">⚠ ' + w + '</p>'; });
+    }
     return '' +
       '<p>Model gốc chạy trên <b>bản sao</b> — model trong scene chưa đổi. Chọn "Áp dụng vào scene" để đổi geometry (giữ backup để khôi phục), hoặc "Tải GLB".</p>' +
       '<table style="width:100%;border-collapse:collapse;font-size:13px">' +
@@ -2015,6 +2334,14 @@
     collapseTrisOnly: collapseTrisOnly,
     medianEdge: medianEdge,
     jointMasks: jointMasks,
+    deviationGate: deviationGate,
+    decimateGated: decimateGated,
+    MIN_MESH_TRIS: MIN_MESH_TRIS,
+    DEV_GATE_MAX_MM: DEV_GATE_MAX_MM,
+    DEV_GATE_P95_MM: DEV_GATE_P95_MM,
+    COLLAPSE_CAP_MULT: COLLAPSE_CAP_MULT,
+    MIN_COMPONENT_TRIS: MIN_COMPONENT_TRIS,
+    DECIMATE_BISECT_ROUNDS: DECIMATE_BISECT_ROUNDS,
     RETOPO_PID_ATTR: RETOPO_PID_ATTR,
     mulberry32: mulberry32,
     MERGE_ANGLE: MERGE_ANGLE,
