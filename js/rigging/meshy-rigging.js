@@ -34,7 +34,12 @@
     rigType: 'humanoid',
     boneCount: 0,
     boneNames: [],
-    modelSource: '—'        // 'Meshy FBX' | 'Current model'
+    modelSource: '—',       // 'Meshy FBX' | 'Current model'
+    /* Tùy chọn v2fun (vòng Meshy→v2fun, 2026-12-09) — mặc định CẢ HAI
+       ĐỀU TẮT (lý do xem panel + IMPL-NOTES §2). */
+    v2funTPose: false,
+    v2funBareNames: false,
+    lastV2FunCheck: null
   };
 
   /* ============================================================
@@ -406,6 +411,83 @@
     }
     anaBlock.appendChild(anaBody);
     body.appendChild(anaBlock);
+
+    /* ==== Xuất cho v2fun — tay duỗi ở tư thế nghỉ (vòng Meshy→v2fun,
+       2026-12-09) ==== */
+    const v2fBlock = U.el('div', { class: 'section-block', style: 'margin-bottom:10px;' });
+    v2fBlock.appendChild(U.el('div', { class: 'section-head' }, [U.el('span', { html: U.icon('model') }), U.el('span', { text: 'Xuất cho v2fun — tay duỗi ở tư thế nghỉ' })]));
+    const v2fBody = U.el('div', { class: 'section-content' });
+    const v2fRow = U.el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;' });
+    v2fRow.appendChild(U.el('button', { class: 'btn sm primary grow', text: 'Kiểm tra v2fun', onclick: function () {
+      const target = PixiStudio.Viewport && PixiStudio.Viewport.getMainModel ? PixiStudio.Viewport.getMainModel() : null;
+      if (!target) { bus.emit('notify', { type: 'warning', title: 'Kiểm tra v2fun', message: 'Chưa có model nào trong scene.' }); return; }
+      if (!PixiStudio.SaveManager || !PixiStudio.SaveManager.checkMeshyV2Fun) { bus.emit('notify', { type: 'error', title: 'Kiểm tra v2fun', message: 'SaveManager.checkMeshyV2Fun chưa sẵn sàng.' }); return; }
+      const res = PixiStudio.SaveManager.checkMeshyV2Fun(target, { tpose: !!MeshyRigging.v2funTPose, bareNames: !!MeshyRigging.v2funBareNames });
+      MeshyRigging.lastV2FunCheck = res;
+      MeshyRigging.renderPanel();
+      bus.emit('notify', {
+        type: res.ok ? 'success' : 'error', title: 'Kiểm tra v2fun — ' + (res.ok ? 'PASS' : 'FAIL'),
+        message: res.verdict || res.error || '',
+        duration: 12000
+      });
+    } }));
+    v2fRow.appendChild(U.el('button', { class: 'btn sm grow', text: 'Xuất FBX+GLB cho v2fun', title: 'FBX+GLB xuất từ trình duyệt cao 2,00 m do studio chuẩn hóa model về 2,0 m khi import (xem ghi chú dưới). File mẫu script Node giữ cao gốc 1,90/1,70 m.', onclick: function () {
+      if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-meshy-v2fun', { v2funTPose: !!MeshyRigging.v2funTPose, v2funBareNames: !!MeshyRigging.v2funBareNames });
+      else bus.emit('notify', { type: 'error', title: 'Meshy→v2fun', message: 'SaveManager chưa sẵn sàng.' });
+    } }));
+    v2fBody.appendChild(v2fRow);
+    /* Tùy chọn v2fun — mặc định CẢ HAI ĐỀU TẮT (xem IMPL-NOTES §2):
+       - T-pose TẮT: giữ A-pose gốc (34,9°). v2fun chấp nhận cả A-pose
+         lẫn T-pose; T-pose chỉ giúp auto-rig đặt marker chính xác hơn,
+         nhưng xoay cả cánh tay + giáp vai nên mặc định không bật.
+       - Tên trần TẮT: giữ mixamorig:* như nút Mixamo; chỉ bật để thử
+         nghiệm giả thuyết H3 (importer v2fun đọc tên mất dấu ':'). */
+    const syncV2FunOpts = function () {
+      window.PixiStudio = window.PixiStudio || {};
+      PixiStudio.MeshyV2FunOptions = { tpose: !!MeshyRigging.v2funTPose, bareNames: !!MeshyRigging.v2funBareNames };
+    };
+    const optTPose = U.el('label', { style: 'display:flex;gap:6px;align-items:flex-start;font-size:12px;line-height:1.45;margin-bottom:6px;cursor:pointer;' });
+    const cbTPose = U.el('input', { type: 'checkbox' });
+    cbTPose.checked = !!MeshyRigging.v2funTPose;
+    cbTPose.addEventListener('change', function () { MeshyRigging.v2funTPose = cbTPose.checked; syncV2FunOpts(); });
+    optTPose.appendChild(cbTPose);
+    optTPose.appendChild(U.el('span', { text: 'T-pose (cho auto-rig v2fun): tay ra ngang 90°, khuỷu duỗi về 5°. Mặc định TẮT — giữ A-pose gốc.' }));
+    v2fBody.appendChild(optTPose);
+    const optBare = U.el('label', { style: 'display:flex;gap:6px;align-items:flex-start;font-size:12px;line-height:1.45;margin-bottom:6px;cursor:pointer;' });
+    const cbBare = U.el('input', { type: 'checkbox' });
+    cbBare.checked = !!MeshyRigging.v2funBareNames;
+    cbBare.addEventListener('change', function () { MeshyRigging.v2funBareNames = cbBare.checked; syncV2FunOpts(); });
+    optBare.appendChild(cbBare);
+    optBare.appendChild(U.el('span', { text: 'Tên xương trần (không mixamorig:) — chỉ để thử nghiệm H3. Mặc định TẮT — giữ mixamorig:*.' }));
+    v2fBody.appendChild(optBare);
+    syncV2FunOpts();
+    /* Ghi chú trung thực (R9): không hứa "tay đúng như Mixamo". */
+    v2fBody.appendChild(U.el('div', { class: 'dim small', style: 'line-height:1.5;margin-bottom:6px;', text: 'Lưu ý: v2fun dùng skeleton chuẩn không có xương ngón (theo docs v2fun) — file này đã duỗi ngón ở tư thế nghỉ (cong 18–61° về 0°) để tay không bị nắm cục; tay sẽ KHÔNG mở/đóng theo animation v2fun, muốn ngón cử động phải rig thủ công. FBX+GLB xuất từ nút này cao 2,00 m (studio chuẩn hóa mọi model import về 2,0 m); chỉ file mẫu xuất bằng script Node mới giữ cao gốc Boss1 1,90 m / girl 1,70 m. Thử GLB trước, FBX sau (hoặc ngược lại) rồi báo kết quả từng file.' }));
+    const vchk = MeshyRigging.lastV2FunCheck;
+    if (vchk) {
+      const box = U.el('div', { style: 'margin-top:8px;padding:6px 8px;border:1px solid var(--border-soft);border-radius:6px;font-size:12px;line-height:1.55;' });
+      box.appendChild(U.el('b', { text: (vchk.ok ? '✓ ' : '✗ ') + (vchk.verdict || vchk.error || '') }));
+      if (vchk.v2funReport) {
+        const vr = vchk.v2funReport;
+        const lines = [];
+        if (vr.fingers) lines.push('Ngón: cong tối đa ' + vr.fingers.maxCurlBefore.toFixed(1) + '° → ' + vr.fingers.maxCurlAfter.toFixed(1) + '° (ngưỡng ≤15°)');
+        if (vr.wrists) {
+          const wl = vr.wrists.sides.Left, wr = vr.wrists.sides.Right;
+          if (wl && wl.after && wr && wr.after) lines.push('Cổ tay: swing ' + wl.before.swingDeg.toFixed(1) + '°/' + wr.before.swingDeg.toFixed(1) + '° → ' + wl.after.swingDeg.toFixed(1) + '° · twist ' + wl.before.twistDeg.toFixed(1) + '°/' + wr.before.twistDeg.toFixed(1) + '° → ' + wl.after.twistDeg.toFixed(1) + '°/' + wr.after.twistDeg.toFixed(1) + '°');
+        }
+        if (vr.strayFix) lines.push('Stray weights: đã gỡ ' + vr.strayFix.totalFixed + ' influence (quy tắc A ' + (vr.strayFix.perRule ? vr.strayFix.perRule.A : '?') + ' + B ' + (vr.strayFix.perRule ? vr.strayFix.perRule.B : '?') + ') · orphan gán lại ' + vr.strayFix.reassigned + '/' + vr.strayFix.orphanVerts);
+        if (vr.tpose) lines.push('T-pose: tay ' + vr.tpose.sides.Left.after.armFromDownDeg.toFixed(1) + '° · khuỷu ' + vr.tpose.sides.Left.after.elbowBendDeg.toFixed(1) + '°');
+        if (vr.bake) lines.push('Bake: ' + vr.bake.meshes + ' mesh · ' + vr.bake.verts + ' verts · lệch identity ' + vr.bake.maxIdentityDrift);
+        if (vr.bakeHeightCheck) lines.push('Cao sau bake: ' + vr.bakeHeightCheck.heightAfterM.toFixed(3) + ' m (trước ' + vr.bakeHeightCheck.heightBeforeM.toFixed(3) + ' m · tỉ lệ ' + vr.bakeHeightCheck.ratio.toFixed(4) + ') · file ≈ ' + vr.bakeHeightCheck.expectedFileHeightM.toFixed(2) + ' m');
+        lines.forEach(function (ln) { box.appendChild(U.el('div', { class: 'dim small', text: ln })); });
+      }
+      if (vchk.afterMap) {
+        box.appendChild(U.el('div', { class: 'dim small', text: 'Sau khi map+v2fun: ' + vchk.afterMap.summary + (vchk.afterMap.errors.length ? ' · LỖI: ' + vchk.afterMap.errors.join('; ') : '') }));
+      }
+      v2fBody.appendChild(box);
+    }
+    v2fBlock.appendChild(v2fBody);
+    body.appendChild(v2fBlock);
 
     /* ==== Auto-Rigging card ==== */
     const card = U.el('div', { class: 'section-block' }, [

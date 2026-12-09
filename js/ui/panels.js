@@ -469,6 +469,35 @@
       }
     });
 
+    /* Topbar "Meshy→v2fun FBX+GLB" (vòng Meshy→v2fun, 2026-12-09) →
+       như nút Meshy→Mixamo rồi thêm tầng xử lý v2fun (duỗi ngón ở tư
+       thế nghỉ + chuẩn hóa cổ tay + sửa stray weights + bake) rồi
+       xuất CẢ FBX + GLB. Tùy chọn T-pose / tên trần đọc từ panel
+       Rigging Studio (PixiStudio.MeshyV2FunOptions, mặc định đều
+       TẮT — xem meshy-rigging.js). Ctrl+Shift+U cũng chạy. */
+    const topMeshyV2Fun = document.getElementById('btn-export-meshy-v2fun');
+    if (topMeshyV2Fun) {
+      topMeshyV2Fun.addEventListener('click', function () {
+        if (!PixiStudio.SaveManager) {
+          bus.emit('notify', { type: 'error', title: 'Meshy→v2fun', message: 'SaveManager chưa sẵn sàng.' });
+          return;
+        }
+        var o = (window.PixiStudio && PixiStudio.MeshyV2FunOptions) || {};
+        PixiStudio.SaveManager.save('fbx-meshy-v2fun', { v2funTPose: !!o.tpose, v2funBareNames: !!o.bareNames });
+      });
+    }
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'U' || e.key === 'u')) {
+        const t = e.target;
+        if (t && t.tagName && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+        e.preventDefault();
+        if (PixiStudio.SaveManager) {
+          var o2 = (window.PixiStudio && PixiStudio.MeshyV2FunOptions) || {};
+          PixiStudio.SaveManager.save('fbx-meshy-v2fun', { v2funTPose: !!o2.tpose, v2funBareNames: !!o2.bareNames });
+        }
+      }
+    });
+
     /* Topbar "Xuất FBX chuẩn" → mở CỬA SỔ BẢNG chuẩn hóa Golden
        (PixiStudio.Modals, cùng pattern Save Center): bảng 6 bước đo thật
        từ model đang load, nút "Chuẩn hóa & Xuất FBX" chạy pipeline 5

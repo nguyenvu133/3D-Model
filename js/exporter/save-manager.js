@@ -35,6 +35,7 @@
     { id: 'blend-kit', name: 'BLEND — Blender Import Kit', ext: '.zip', icon: 'model', real: true, desc: 'ZIP: model.glb + script .py chạy trong Blender (Scripting → Run) tạo mesh+texture thật → Save As .blend' },
     { id: 'fbx-mixamo-rig', name: 'FBX 2013 Mixamo-safe (mesh-only, tự auto-rig)', ext: '.fbx', icon: 'model', real: true, desc: 'FBX 2013 (version 7300) Mixamo-safe: file xuất ra là mesh-only (Mixamo tự auto-rig) + texture nhúng, < 50k tris. Khung 65 xương mixamorig:* chỉ dựng TRONG SCENE để làm animation, KHÔNG xuất xương ra file — vì file có xương bị Mixamo từ chối ở bước map-skeleton (xem MIXAMO_EXPORT_FIX.md Lần 4).' },
     { id: 'fbx-meshy-mixamo', name: 'FBX Meshy→Mixamo (CÓ RIG — cần kiểm chứng upload)', ext: '.fbx', icon: 'model', real: true, desc: 'FBX 2013 (version 7300) CÓ RIG từ model Meshy Smart Rig (Bone_00x) đang load: đổi tên xương sang mixamorig:* trên BẢN SAO, tổng hợp Neck cho Boss1, hiệu chỉnh Hips lật cho naraka_girl, giữ nguyên mesh/materials/textures/skin weights/clips. CHƯA kiểm chứng upload Mixamo thật — file có xương từng bị Mixamo từ chối (Lần 4); dùng cho Blender/Unity thì chắc chắn, lên Mixamo phải thử upload trước khi tin.' },
+    { id: 'fbx-meshy-v2fun', name: 'FBX+GLB Meshy→v2fun (tay duỗi ở tư thế nghỉ)', ext: '.fbx', icon: 'model', real: true, desc: 'FBX 2013 (version 7300) CÓ RIG + GLB đối chứng, từ model Meshy (Bone_00x) đang load: đổi tên xương sang mixamorig:* trên BẢN SAO (như nút Meshy→Mixamo) RỒI duỗi ngón tay ở tư thế nghỉ (cong về 0°), chuẩn hóa cổ tay đối xứng gương, sửa stray weights ngón tay, nướng tư thế mới vào mesh. v2fun dùng skeleton chuẩn KHÔNG có xương ngón (theo docs v2fun) nên tay chỉ đẹp ở tư thế nghỉ — tay sẽ KHÔNG mở/đóng theo animation v2fun. CHƯA kiểm chứng upload v2fun thật.' },
     { id: 'obj', name: 'OBJ', ext: '.obj', icon: 'file', real: true, desc: 'Wavefront — chỉ geometry, phổ biến Universal' },
     { id: 'obj-color', name: 'OBJ + MTL + Texture (ZIP CÓ MÀU)', ext: '.zip', icon: 'scene', real: true, desc: 'ZIP: model.obj + model.mtl + ảnh texture (map_Kd / norm). OBJ chỉ mang màu khi đi kèm .mtl và ảnh — ZIP giữ đủ bộ 3 để Blender/Maya/Unity/Mixamo import ra CÓ MÀU.' },
     { id: 'stl', name: 'STL', ext: '.stl', icon: 'print', real: true, desc: '3D Printing — binary mesh không màu' },
@@ -1125,6 +1126,19 @@ tỉ lệ.
       var RL = window.PixiStudio && PixiStudio.ArpRigLayers;
       if (RL && typeof RL.stripNonDeformFromClone === 'function') RL.stripNonDeformFromClone(clone);
     } catch (e) {}
+    /* D6 (sửa 2026-12-09, VERIFY.md): root.clone(true) CHIA SẺ geometry
+       với model gốc (three r128 Mesh.copy chỉ copy tham chiếu) — bake
+       và sửa weights trên clone ghi đè mảng chung, biến dạng luôn model
+       trong scene (1 lần chạy pipeline: cao live 1,90 m → 1,805 m;
+       bấm "Kiểm tra" cũng hỏng model). Deep-copy geometry (mọi
+       attribute + index — skinIndices/skinWeights nằm trong attributes
+       nên được copy theo) để clone hoàn toàn độc lập với scene. Áp cho
+       MỌI đường xuất dùng hàm này (Mixamo/v2fun/…): không đường nào dựa
+       vào việc chia sẻ geometry với scene (hàm này sinh ra để xuất mà
+       KHÔNG sửa scene). */
+    clone.traverse(function (o) {
+      if ((o.isMesh || o.isSkinnedMesh) && o.geometry) o.geometry = o.geometry.clone();
+    });
     return clone;
   }
 
@@ -2194,6 +2208,317 @@ tỉ lệ.
     return flow;
   }
 
+  /* ============================================================
+     MESHY → v2fun FBX + GLB (vòng 2026-12-09)
+     ------------------------------------------------------------
+     Khác nút Meshy→Mixamo ở đúng 1 tầng xử lý thêm (xem
+     js/rigging/meshy-v2fun.js — MeshyV2Fun.applyV2FunToClone),
+     chạy SAU applyToClone và TRƯỚC khi ghi file, TRÊN CLONE:
+       R3. Gỡ weight xương ngón khỏi verts váy/thân dưới (y<0,35 m)
+           + verts xa chuỗi ngón >85 mm (influence >0) — gán lại
+           verts orphan theo vert kề gần nhất.
+       R5. Tùy chọn T-pose (mặc định TẮT — xem panel): tay ra ngang
+           90°, khuỷu duỗi về 5°.
+       R2. Cổ tay đối xứng gương (twist ±17,45°) + giảm gập về 12°.
+       R1. Duỗi ngón về 0° (ngưỡng PASS ≤15°).
+       BAKE. Nướng tư thế mới vào geometry (positions + normals)
+           rồi rebind IBM mới — bắt buộc, vì FBXBinary.write và
+           GLTFExporter đều suy IBM từ bind pose mới.
+     GIỮ NGUYÊN (từ đường Mixamo): tên mixamorig:*, Neck tổng hợp,
+     Hips Boss1, giáp vai weight vào xương tay, công thức 2 texture,
+     FBX 7300 mixamoNames:false, đổi tên track clip.
+     Xuất CẢ FBX + GLB (cùng clone): GLB qua THREE.GLTFExporter
+     r128 (binary) — KHÔNG dùng GLBWriter (nó không ghi skins).
+     SỬA LỖI SAU KIỂM CHỨNG (2026-12-09, VERIFY.md — D1–D6):
+       D1: GLTFExporter.parse r128 chỉ có 3 tham số — bỏ onError,
+           options lên vị trí 3, guard `instanceof ArrayBuffer`.
+       D2/D4: applyV2FunToClone trung hòa scale root về 1 trước
+           pipeline (bake ×1,0 như Node) rồi khôi phục sau bake;
+           saveFBXMeshyV2Fun TÁI DÙNG clone của bước kiểm thay vì
+           chạy pipeline lần 2 (teo 0,95² / xoay T-pose kép).
+       D6: cloneModelForExport deep-copy geometry — bake/sửa weights
+           không bao giờ chạm model gốc trong scene.
+       PASS gây hiểu lầm: applyV2FunToClone thêm bakeHeightCheck
+           (cao geometry sau bake vs trước bake, tỉ lệ 0,98–1,02);
+           verdict "Kiểm tra v2fun" ghi rõ cao sau bake + cao file.
+     Tùy chọn (SaveManager.save overrideOptions):
+       v2funTPose (mặc định false), v2funBareNames (mặc định false
+       — tên trần không mixamorig:, chỉ để thử nghiệm H3).
+     GIỚI HẠN HỦY (cancel): như đường Mixamo — FBXBinary.write
+     chạy SYNC nên Hủy chỉ chặn được TRƯỚC khi ghi FBX; GLB chạy
+     sau FBX (FBX đã tải về thì không hủy được nữa).
+     GIỚI HẠN v2fun: CHƯA kiểm chứng upload v2fun thật; tay không
+     mở/đóng theo animation v2fun (skeleton chuẩn v2fun không có
+     xương ngón — ghi rõ trong notify + tooltip, không hứa như Mixamo).
+     ============================================================ */
+  function checkMeshyV2Fun(target, opts) {
+    opts = opts || {};
+    var V = PixiStudio.MixamoValidator;
+    var MBM = PixiStudio.MeshyBoneMap;
+    var V2F = PixiStudio.MeshyV2Fun;
+    if (!target) return { ok: false, error: 'Chưa có model nào để kiểm tra.' };
+    if (!V) return { ok: false, error: 'Thiếu module MixamoValidator.' };
+    if (!MBM) return { ok: false, error: 'Thiếu module MeshyBoneMap.' };
+    if (!V2F) return { ok: false, error: 'Thiếu module MeshyV2Fun (js/rigging/meshy-v2fun.js chưa load).' };
+    var before, afterMap = null, mapReport = null, v2funReport = null;
+    try {
+      var rb = V.check(target, { mode: 'rig', meshy: true });
+      before = { ok: rb.ok, errors: rb.errors, warnings: rb.warnings, stats: rb.stats, summary: V.summary(rb) };
+    } catch (e) {
+      return { ok: false, error: 'Validator lỗi: ' + String(e && e.message || e) };
+    }
+    /* D2/D4 (sửa 2026-12-09): trung hòa scale root về 1 TRƯỚC khi map +
+       v2fun — toàn bộ pipeline chạy ở scale 1 như script Node: bake
+       ×1,0 (bindMatrixInverse = 1, IBMs tính ở scale 1 khi tổng hợp
+       Neck), đo stray chains-vs-verts cùng tỉ lệ. Khôi phục scale sau
+       khi xong để file xuất cao 2,00 m như đường Mixamo. */
+    var savedRootScale = null;
+    try {
+      var clone = cloneModelForExport(target);
+      if (clone.scale) {
+        savedRootScale = clone.scale.clone();
+        if (savedRootScale.x !== 1 || savedRootScale.y !== 1 || savedRootScale.z !== 1) {
+          clone.scale.set(1, 1, 1);
+          clone.updateMatrixWorld(true);
+        } else savedRootScale = null;
+      }
+      mapReport = MBM.applyToClone(clone, { prefix: !opts.bareNames });
+      if (mapReport.error) {
+        return { ok: false, before: before, afterMap: null, mapReport: mapReport, verdict: 'FAIL — ' + mapReport.error };
+      }
+      v2funReport = V2F.applyV2FunToClone(clone, { tpose: !!opts.tpose, bareNames: !!opts.bareNames });
+      /* Khôi phục scale root hiển thị TRƯỚC validator cuối để validator
+         đo model ở đúng tỉ lệ file xuất (cao 2,00 m như Mixamo). */
+      if (savedRootScale) { clone.scale.copy(savedRootScale); clone.updateMatrixWorld(true); }
+      /* Cao file ≈ cao sau bake × scale root GỐC (không phải ×1 như
+         v2funReport tự tính — nó chỉ thấy scale đã trung hòa về 1). */
+      if (savedRootScale && v2funReport && v2funReport.bakeHeightCheck) {
+        v2funReport.bakeHeightCheck.expectedFileHeightM = +(v2funReport.bakeHeightCheck.heightAfterM * savedRootScale.y).toFixed(4);
+      }
+      var ra = V.check(clone, { mode: 'rig' });
+      afterMap = { ok: ra.ok, errors: ra.errors, warnings: ra.warnings, stats: ra.stats, summary: V.summary(ra) };
+    } catch (e) {
+      return { ok: false, before: before, afterMap: null, mapReport: mapReport, v2funReport: v2funReport, verdict: 'FAIL — clone/map/v2fun lỗi: ' + String(e && e.message || e) };
+    }
+    var ok = afterMap.ok && (!v2funReport || v2funReport.pass);
+    /* D2/D4 (sửa 2026-12-09): verdict PHẢI ghi rõ cao geometry ĐÃ BAKE
+       (cao file ≈ cao sau bake × scale root) — PASS cũ chỉ đo xương +
+       lệch identity nên không phát hiện bake teo ×0,95. */
+    var bakeTxt = '';
+    if (v2funReport && v2funReport.bakeHeightCheck) {
+      var bh = v2funReport.bakeHeightCheck;
+      bakeTxt = ' · cao sau bake ' + bh.heightAfterM.toFixed(3) + ' m (trước ' + bh.heightBeforeM.toFixed(3) + ' m, tỉ lệ ' + bh.ratio.toFixed(4) + ') · file ≈ ' + bh.expectedFileHeightM.toFixed(2) + ' m';
+    }
+    var verdict = ok
+      ? 'PASS — sẵn sàng xuất FBX+GLB Meshy→v2fun (' + (mapReport.modelId || '?') + (opts.tpose ? ', T-pose' : ', A-pose') + ')' + bakeTxt
+      : 'FAIL — ' + (afterMap.ok ? 'xử lý v2fun chưa đạt (xem chi tiết)' : 'sau khi map vẫn còn lỗi: ' + afterMap.errors.join('; ')) + bakeTxt;
+    /* D2/D4 (sửa 2026-12-09): trả kèm clone ĐÃ XỬ LÝ để bước xuất tái
+       dùng thay vì chạy pipeline lần 2 (chạy 2 lần → bake teo 0,95² =
+       0,9025, xoay T-pose kép 55°×2). Clone này độc lập với scene
+       (geometry deep-copy, D6) nên xuất không đụng model gốc. */
+    return { ok: ok, before: before, afterMap: afterMap, mapReport: mapReport, v2funReport: v2funReport, verdict: verdict, clone: clone };
+  }
+  SaveManager.checkMeshyV2Fun = checkMeshyV2Fun;
+
+  /* Chuyển attribute non-Float32 → Float32 trên CLONE cho
+     GLTFExporter r128 (không bake world matrix như
+     deepConvertForExporter — bake đó phá skin; clone này đã bake
+     tư thế v2fun vào geometry rồi, chỉ cần đổi kiểu attribute). */
+  function float32AttrsForExporter(root) {
+    root.traverse(function (o) {
+      if (!o.isMesh || !o.geometry) return;
+      var g = o.geometry;
+      ['position', 'normal', 'uv', 'uv2', 'tangent', 'color'].forEach(function (key) {
+        var a = g.attributes[key];
+        if (!a || a.array instanceof Float32Array) return;
+        var f = new Float32Array(a.count * a.itemSize);
+        if (a.normalized) {
+          var src = a.array, scale = 1;
+          if (src instanceof Int8Array) scale = 127;
+          else if (src instanceof Int16Array) scale = 32767;
+          else if (src.constructor && src.constructor.name === 'Uint8Array') scale = 255;
+          for (var i = 0; i < f.length; i++) f[i] = src[i] / scale;
+        } else {
+          for (var i = 0; i < f.length; i++) f[i] = a.array[i];
+        }
+        g.setAttribute(key, new THREE.BufferAttribute(f, a.itemSize, false));
+      });
+    });
+  }
+
+  function saveFBXMeshyV2Fun(target, modelName, finish, fmt, opts) {
+    opts = opts || {};
+    var v2funOpts = { tpose: !!opts.v2funTPose, bareNames: !!opts.v2funBareNames };
+    var cancelFlag = { cancelled: false };
+    var WB = PixiStudio.WorkerBridge;
+    PixiStudio.Notifications.updateLoading(5, 'Kiểm tra tiền xuất Meshy→v2fun…');
+    var flow = new Promise(function (resolve) {
+      setTimeout(function () {
+        try {
+          if (cancelFlag.cancelled) { resolve(null); return; }
+          /* Bước 1 — kiểm tra tiền xuất (gốc + sau map + v2fun). */
+          var chk = checkMeshyV2Fun(target, v2funOpts);
+          if (!chk.ok) {
+            PixiStudio.Notifications.hideLoading();
+            bus.emit('notify', {
+              type: 'error', title: 'Meshy→v2fun — chưa đủ điều kiện',
+              message: (chk.verdict || chk.error || 'Kiểm tra thất bại.') +
+                (chk.before && chk.before.errors.length ? ' (Trước khi map: ' + chk.before.errors.slice(0, 3).join('; ') + ')' : ''),
+              duration: 12000
+            });
+            resolve(null);
+            return;
+          }
+          var mapReport = chk.mapReport;
+          PixiStudio.Notifications.updateLoading(35, 'Duỗi ngón + chuẩn hóa cổ tay v2fun trên bản sao…');
+          setTimeout(function () {
+            try {
+              if (cancelFlag.cancelled) { resolve(null); return; }
+              /* Bước 2 — TÁI DÙNG clone đã xử lý ở bước kiểm (D2/D4, sửa
+                 2026-12-09): trước đây clone + map + v2fun LẠI từ đầu
+                 nên pipeline chạy 2 lần → bake teo 0,95² = 0,9025
+                 (A-pose), xoay T-pose kép 55°×2 (D4). Clone của bước
+                 kiểm đã qua đủ map + v2fun + validator, geometry
+                 deep-copy (D6) nên không đụng scene; dùng lại đúng
+                 clone đó, không chạy lại. */
+              var clone = chk.clone;
+              var rep = chk.mapReport;
+              var v2fRep = chk.v2funReport;
+              if (!clone || !rep || !v2fRep) {
+                PixiStudio.Notifications.hideLoading();
+                bus.emit('notify', { type: 'error', title: 'Meshy→v2fun lỗi', message: 'Thiếu clone đã kiểm (bước kiểm không trả clone) — không xuất.' });
+                resolve(null);
+                return;
+              }
+              PixiStudio.Notifications.updateLoading(55, 'Chờ texture decode để nhúng màu vào FBX…');
+              var MSE0 = PixiStudio.MixamoSafeExport;
+              var readyP = (MSE0 && MSE0.waitMeshoptReady) ? MSE0.waitMeshoptReady(5000) : Promise.resolve(false);
+              Promise.all([waitForTextures(clone, 8000), readyP]).then(function (results) {
+                var tx = results[0];
+                setTimeout(function () {
+                  try {
+                    if (cancelFlag.cancelled) { resolve(null); return; }
+                    /* Bước 3 — clips (nếu có): đổi tên track theo map. */
+                    var anims = [];
+                    var clipWarn = '';
+                    try {
+                      var ARP = PixiStudio.ArpExport;
+                      if (ARP && ARP.listClipsForExport && ARP.prepareAnimations) {
+                        var clips = ARP.listClipsForExport(target).map(function (e) { return e.clip; });
+                        var ap = ARP.prepareAnimations(clone, { clips: clips, bakeFps: 0, rootMotion: true }, rep.renameMap);
+                        anims = ap.animations || [];
+                      }
+                    } catch (e) { clipWarn = 'clip không xuất được (' + String(e && e.message || e) + ') — file ra không có animation'; }
+                    PixiStudio.Notifications.updateLoading(75, 'Ghi FBX 2013 có rig (tay đã duỗi ở tư thế nghỉ)…');
+                    setTimeout(function () {
+                      try {
+                        /* ĐIỂM HỦY CUỐI: sau mốc này FBXBinary.write chạy
+                           sync không dừng được — kiểm tra lần cuối. */
+                        if (cancelFlag.cancelled) {
+                          PixiStudio.Notifications.hideLoading();
+                          bus.emit('notify', { type: 'warning', title: 'Meshy→v2fun', message: 'Đã hủy trước khi ghi file — chưa tạo file nào.' });
+                          resolve(null);
+                          return;
+                        }
+                        var res = PixiStudio.FBXBinary.write(clone, {
+                          version: 7300,
+                          keepSkeleton: true,
+                          noSkeleton: false,
+                          prepareMixamo: true,
+                          mixamoNames: false,
+                          upAxis: 'Y',
+                          autoScale: true,
+                          includeTextures: true,
+                          embedTextures: true,
+                          animations: anims,
+                          fps: 30
+                        });
+                        var blob = new Blob([res.bytes], { type: 'application/octet-stream' });
+                        var name = buildFileName(modelName, 'meshy-v2fun', fmt ? fmt.ext : '.fbx');
+                        finish(blob, { v2fun: true, textures: res.report.textures, bones: res.report.bones, hasSkin: res.report.hasSkin }, name);
+                        var r = res.report;
+                        var warn = [];
+                        if (mapReport.neck && mapReport.neck.ok) warn.push('Boss1: đã tổng hợp Neck (Chest→Head ' + mapReport.neck.neckLengthChestToHead.toFixed(3) + ' m, Neck→Head ' + mapReport.neck.neckToHeadLength.toFixed(3) + ' m)');
+                        if (mapReport.hips && mapReport.hips.applied) warn.push('naraka_girl: Hips đã hiệu chỉnh ' + mapReport.hips.beforeDeg.toFixed(1) + '° → ' + mapReport.hips.afterDeg.toFixed(1) + '° (world + skin giữ nguyên)');
+                        if (!r.textures && tx.total) warn.push('texture chưa decode xong (' + tx.ready + '/' + tx.total + ') — file sẽ KHÔNG có màu');
+                        if (clipWarn) warn.push(clipWarn);
+                        (chk.afterMap.warnings || []).forEach(function (w) { warn.push(w); });
+                        var v2sum = 'ngón duỗi về ' + (v2fRep.fingers ? v2fRep.fingers.maxCurlAfter.toFixed(1) : '?') + '° (gốc ' + (v2fRep.fingers ? v2fRep.fingers.maxCurlBefore.toFixed(1) : '?') + '°) · cổ tay swing ' + (v2fRep.wrists && v2fRep.wrists.sides.Left && v2fRep.wrists.sides.Left.after ? v2fRep.wrists.sides.Left.after.swingDeg.toFixed(1) : '?') + '°/twist ±' + (v2fRep.wrists ? v2fRep.wrists.targetTwistDeg : '?') + '° · stray weights đã gỡ ' + (v2fRep.strayFix ? v2fRep.strayFix.totalFixed : '?') + ' (orphan gán lại ' + (v2fRep.strayFix ? v2fRep.strayFix.reassigned : '?') + ')' + (v2funOpts.tpose ? ' · T-pose 90°' : ' · A-pose giữ nguyên');
+                        /* Bước 4 — GLB đối chứng (cùng clone đã xử lý
+                           v2fun). GLTFExporter chạy async; lỗi GLB chỉ
+                           cảnh báo, FBX đã lưu vẫn giữ nguyên. */
+                        PixiStudio.Notifications.updateLoading(88, 'Ghi GLB đối chứng (cùng tư thế nghỉ v2fun)…');
+                        var glbDone = function (glbWarn) {
+                          bus.emit('notify', {
+                            type: 'warning',
+                            title: 'FBX+GLB Meshy→v2fun đã lưu (CHƯA kiểm chứng upload)',
+                            message: 'FBX 2013 (version ' + r.version + ') · ' + rep.renamed + ' xương đổi tên → ' + (v2funOpts.bareNames ? 'tên trần (thử nghiệm H3)' : 'mixamorig:*') + ' · ' + (r.bones || 0) + ' xương · skin ' + (r.hasSkin ? 'giữ nguyên' : 'KHÔNG CÓ') + ' · ' + r.meshes + ' mesh · ' + r.textures + ' texture nhúng · ' + (anims.length ? anims.length + ' clip' : '0 clip (gốc không có clip)') + ' · ' + U.formatBytes(r.bytes) + ' + 1 file GLB đối chứng' + (glbWarn ? ' (' + glbWarn + ')' : '') +
+                              ' — ' + v2sum +
+                              ' — ⚠️ v2fun dùng skeleton chuẩn KHÔNG có xương ngón (theo docs v2fun): tay chỉ đẹp ở tư thế nghỉ, sẽ KHÔNG mở/đóng theo animation v2fun; muốn ngón cử động phải rig thủ công. Thử GLB trước, FBX sau (hoặc ngược lại) rồi báo kết quả từng file. PHẢI thử upload v2fun thật trước khi tin.' +
+                              (warn.length ? ' LƯU Ý: ' + warn.join('; ') : ''),
+                            duration: 25000
+                          });
+                          resolve(null);
+                        };
+                        try {
+                          if (!THREE.GLTFExporter) { glbDone('thiếu GLTFExporter nên chỉ có FBX'); return; }
+                          float32AttrsForExporter(clone);
+                          /* D1 (sửa 2026-12-09, VERIFY.md): GLTFExporter r128
+                             chỉ có parse(input, onDone, options) — 3 tham số.
+                             Bản cũ truyền 4 tham số (onDone, onErrorFn,
+                             {binary:true}) nên onError rơi vào vị trí options
+                             và {binary:true} bị bỏ → onDone nhận object JSON
+                             → Blob thành "[object Object]" (15 byte). */
+                          new THREE.GLTFExporter().parse(clone, function (glbResult) {
+                            try {
+                              if (!(glbResult instanceof ArrayBuffer)) { glbDone('GLB lỗi: GLTFExporter không trả ArrayBuffer (nhận ' + (glbResult && glbResult.constructor ? glbResult.constructor.name : typeof glbResult) + ') — kiểm tra options binary'); return; }
+                              var glbBlob = new Blob([glbResult], { type: 'model/gltf-binary' });
+                              finish(glbBlob, { v2fun: true, glb: true }, buildFileName(modelName, 'meshy-v2fun', '.glb'));
+                              glbDone(null);
+                            } catch (e) { glbDone('GLB lỗi khi tải về (' + String(e && e.message || e) + ')'); }
+                          }, { binary: true, animations: anims });
+                        } catch (e) { glbDone('GLB lỗi (' + String(e && e.message || e) + ')'); }
+                      } catch (err) {
+                        PixiStudio.Notifications.hideLoading();
+                        bus.emit('notify', { type: 'error', title: 'Meshy→v2fun FBX lỗi', message: String(err && err.message || err) });
+                        resolve(null);
+                      }
+                    }, 40);
+                  } catch (err) {
+                    PixiStudio.Notifications.hideLoading();
+                    bus.emit('notify', { type: 'error', title: 'Meshy→v2fun lỗi', message: String(err && err.message || err) });
+                    resolve(null);
+                  }
+                }, 40);
+              });
+            } catch (err) {
+              PixiStudio.Notifications.hideLoading();
+              bus.emit('notify', { type: 'error', title: 'Meshy→v2fun lỗi', message: String(err && err.message || err) });
+              resolve(null);
+            }
+          }, 40);
+        } catch (err) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→v2fun lỗi', message: String(err && err.message || err) });
+          resolve(null);
+        }
+      }, 30);
+    });
+    /* Progress overlay + nút Hủy (tạo động qua WorkerBridge, không sửa
+       index.html). Hủy chỉ có tác dụng TRƯỚC khi ghi FBX (xem trên). */
+    if (WB && WB.runWithProgress) {
+      var handle = WB.runWithProgress('Đang xuất FBX+GLB Meshy→v2fun…', flow, { cancellable: true });
+      var origCancel = handle.cancel;
+      handle.cancel = function () {
+        cancelFlag.cancelled = true;
+        if (WB) WB.cancelAll();
+        origCancel();
+      };
+      return handle.promise;
+    }
+    return flow;
+  }
+
   function saveFBXBinary(target, modelName, finish, fmt) {
     /* Lần 7 (11-2026) — preset Mixamo KHÔNG được ghi skeleton: file có
        xương (A-pose, chỉ 24/65 xương có skin) bị Mixamo từ chối ở bước
@@ -3064,6 +3389,26 @@ tỉ lệ.
           return Promise.resolve(null);
         }
         return saveFBXMeshyMixamo(target, modelName, finish, fmt);
+      }
+
+      /* ===== FBX 2013 + GLB Meshy→v2fun (tay duỗi ở tư thế nghỉ) ===== */
+      case 'fbx-meshy-v2fun': {
+        if (!PixiStudio.FBXBinary) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→v2fun', message: 'Thiếu module FBXBinary.' });
+          return Promise.resolve(null);
+        }
+        if (!PixiStudio.MeshyBoneMap) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→v2fun', message: 'Thiếu module MeshyBoneMap (js/rigging/meshy-bone-map.js chưa load).' });
+          return Promise.resolve(null);
+        }
+        if (!PixiStudio.MeshyV2Fun) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→v2fun', message: 'Thiếu module MeshyV2Fun (js/rigging/meshy-v2fun.js chưa load).' });
+          return Promise.resolve(null);
+        }
+        return saveFBXMeshyV2Fun(target, modelName, finish, fmt, opts);
       }
 
       /* ===== OBJ + MTL + TEXTURE (ZIP) — OBJ "có màu" ===== */
