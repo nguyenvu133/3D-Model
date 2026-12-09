@@ -32,6 +32,19 @@
  *      <85 mm, nhưng sau khi duỗi thì cách chuỗi thẳng >85 mm).
  *      Preview = đúng công thức bake, tính trước khi sửa weights;
  *      verts bị gỡ xong không còn weight ngón nên không thể stray.
+ *  R3-C. fixStrayArmWeights (vòng chẩn đoán lần 2, 2026-12-09) — gỡ
+ *      weight xương TAY (Shoulder/Arm/ForeArm/Hand) khỏi verts thân/
+ *      vải/tóc. Skinning gốc Meshy rất loãng: áo choàng lưng + khăn +
+ *      dải vải + tóc dài + hông/đùi mang weight tay tới 0,66, nên
+ *      bake T-pose (tay xoay 55°) kéo 1.431 verts thân/tóc lệch
+ *      20–263 mm, áo choàng lưng lệch p90 251 mm (đo độc lập trên
+ *      file T-pose mẫu). Quy tắc khoảng cách Euclid KHÔNG tách được
+ *      (tay áo rộng cũng cách chuỗi tay 100–300 mm) nên dùng BFS
+ *      geodesic trên đồ thị mesh: hạt ARM = verts sát chuỗi tay,
+ *      hạt TORSO = verts dominant xương thân; verts arm-dom còn lại
+ *      nhận nhãn theo hạt gần nhất trên bề mặt (áo choàng → TORSO,
+ *      ống tay áo → ARM). Đo trên VỊ TRÍ REST (geometry, chưa bake),
+ *      chuỗi tay chụp TRƯỚC khi xoay.
  *  BAKE. bakePoseIntoGeometry — nướng tư thế mới VÀO geometry
  *      (weights đã sửa xong nên váy không bị kéo theo ngón).
  *      (positions + normals) bằng skinning CPU (boneTransform) với
@@ -90,6 +103,12 @@
                                  ngón >85 mm thì không thể là thịt tay dù weight
                                  nhỏ; gỡ hết mới hết kéo. (Bản nháp dùng ngưỡng
                                  0,15 đã đo là chưa đủ — xem IMPL-NOTES.) */
+    armSeedDistMm: 60,        /* R3-C: bán kính hạt giống ARM cho BFS geodesic —
+                                 verts dominant xương tay mà cách chuỗi tay (nghỉ)
+                                 ≤60 mm thì chắc chắn là thịt tay/ống tay áo.
+                                 Đo: chỉ 61 split-verts (11 vị trí) trong 60 mm;
+                                 thịt tay thật nằm sát chuỗi, áo choàng/khăn xa
+                                 hơn hẳn nên 60 mm tách được hạt giống. */
     tposeArmDeg: 90,          /* R5: tay 85–90° so với phương đứng (chọn 90° = ngang hẳn,
                                  dễ đo/kiểm marker auto-rig; nằm trong khoảng 85–90°) */
     tposeElbowDeg: 5          /* R5: khuỷu duỗi về ~5° */
@@ -99,6 +118,10 @@
   var HAND_RE = /^(Left|Right)Hand$/;
   var FOREARM_RE = /^(Left|Right)ForeArm$/;
   var ARM_RE = /^(Left|Right)Arm$/;
+  /* R3-C: toàn bộ chuỗi tay (không tính ngón). */
+  var ARMCHAIN_RE = /^(Left|Right)(Shoulder|Arm|ForeArm|Hand)$/;
+  function isArmChainName(bn) { return ARMCHAIN_RE.test(bare(bn)); }
+  function isFingerName(bn) { return FINGER_RE.test(bare(bn)); }
 
   function bare(name) { return String(name || '').replace(/^mixamorig:?/, ''); }
   function clamp(x, a, b) { return Math.min(b, Math.max(a, x)); }
@@ -134,6 +157,7 @@
     return out;
   }
   function isFingerBone(bone) { return FINGER_RE.test(bare(bone.name)); }
+  function isArmChainBone(bone) { return bone ? isArmChainName(bone.name) : false; }
 
   /* Xoay orientation world của 1 xương quanh 1 trục world (giữ
      nguyên vị trí world của xương; con cháu xoay theo). */
@@ -647,6 +671,401 @@
     return report;
   }
 
+  /* ============ R3-C — WEIGHT XƯƠNG TAY LÊN THÂN/VẢI/TÓC ============
+   * (vòng chẩn đoán lần 2, 2026-12-09 — lỗi thật trong file T-pose
+   * mẫu: user báo "khăn/áo choàng đỏ ở thân bị lỗi" trên v2fun.)
+   *
+   * VÌ SAO: skinning gốc Meshy rất loãng — áo choàng lưng, khăn, dải
+   * vải, tóc dài, hông/đùi mang weight tay (Shoulder/Arm/ForeArm/
+   * Hand) tới 0,66. Khi bake T-pose xoay tay 55° (A-pose → ngang),
+   * các weights đó kéo 1.431 verts thân/tóc lệch 20–263 mm (p50
+   * 86 mm); áo choàng lưng 78% verts arm-dom, lệch p90 251 mm,
+   * max 392 mm. Fix ngón (R3) không chạm được nhóm này.
+   *
+   * VÌ SAO PHẢI DÙNG BFS (không dùng khoảng cách Euclid):
+   *   - Quy tắc "cách chuỗi tay >X mm → gỡ" gỡ nhầm thịt tay thật:
+   *     tay áo rộng cũng cách chuỗi 100–300 mm (arm-dom p10=83,
+   *     p50=155 mm; chỉ 61 split-verts trong 60 mm của chuỗi).
+   *   - Nhưng liên thông BỀ MẶT tách được: áo choàng/khăn nối với
+   *     thân qua ngực/lưng (đường ngắn trên mesh), ống tay áo nối
+   *     trực tiếp với tay. BFS hop-count từ hạt giống ARM/TORSO
+   *     cho ranh giới đúng khớp vai/nách (đã kiểm bằng render
+   *     vertex-color trên file T-pose mẫu — xem FIX-NOTES-LAN2.md).
+   *
+   * QUY TẮC C (gỡ influence xương tay của 1 vert):
+   *   C1  — dominant KHÔNG phải xương tay/ngón → mọi influence tay
+   *         là stray (thân/chân/vải/tóc không bao giờ theo tay).
+   *   C-BFS — dominant LÀ xương tay NHƯNG nhãn BFS = TORSO (áo
+   *         choàng, khăn, dải vải, tóc — nối với thân, không phải
+   *         ống tay áo) → mọi influence tay là stray.
+   *   Giữ nguyên: verts dominant là xương ngón (thuộc về fix ngón);
+   *   verts arm-dom + nhãn ARM (thịt tay/ống tay áo thật); verts
+   *   không gán nhãn (mảnh mesh rời, không có hạt giống) — an toàn.
+   * Đo trên VỊ TRÍ REST (geometry, chưa bake) + chuỗi tay nghỉ
+   * chụp TRƯỚC khi xoay; donor gán lại cũng đo trên vị trí rest
+   * (KHÔNG dùng preview: vị trí preview của verts bị tay kéo đã
+   * dời về phía tay, donor gần nhất theo preview có thể là tay).
+   *
+   * NHÃN ĐƯỢC ĐÓNG BĂNG (quan trọng): nhãn BFS phải tính MỘT LẦN
+   * từ weights GỐC (sau fix ngón, trước fix tay) rồi dùng chung
+   * cho cả fix lẫn đo-sau. Tính lại nhãn từ weights ĐÃ SỬA là
+   * vòng tròn: verts vừa bị gỡ thành hạt TORSO mới, kéo theo 265
+   * verts ống tay áo (dominant Arm 0,67–0,89, y 0,82–1,06 m — tay
+   * áo thật, nhãn gốc ARM) lật sang TORSO; lặp lại sẽ ăn mòn dần
+   * cả tay áo tới tận hạt giống. Nhãn gốc đã kiểm bằng render
+   * vertex-color là đúng giải phẫu (xem FIX-NOTES-LAN2.md) nên
+   * nó là chuẩn — applyV2FunToClone tính nhãn một lần rồi truyền
+   * vào cả hai hàm qua tham số `labeled`. */
+
+  /* Chụp vị trí world các khớp tay Ở TƯ THẾ NGHỈ (trước mọi xoay),
+     dùng làm chuỗi tay cho hạt giống BFS. PHẢI chụp TRƯỚC
+     applyTPose/normalizeWrists/straightenFingers — sau khi xoay,
+     chuỗi tay đã ở tư thế mới, hạt giống sẽ sai. */
+  function captureArmChain(THREE, bones) {
+    var out = {};
+    if (!THREE) return out;
+    ['Left', 'Right'].forEach(function (side) {
+      var pts = [];
+      ['Shoulder', 'Arm', 'ForeArm', 'Hand'].forEach(function (n) {
+        var b = bones[side + n];
+        if (!b) return;
+        var v = new THREE.Vector3();
+        b.getWorldPosition(v);
+        pts.push(v);
+      });
+      if (pts.length === 4) out[side] = pts;
+    });
+    return out;
+  }
+  function armChainSegmentsFromCaptured(chain) {
+    var segs = [];
+    ['Left', 'Right'].forEach(function (side) {
+      var pts = chain[side];
+      if (!pts) return;
+      for (var i = 0; i < pts.length - 1; i++) segs.push([pts[i], pts[i + 1]]);
+    });
+    return segs;
+  }
+
+  /* Phân vùng ARM / TORSO bằng BFS đa nguồn trên đồ thị mesh:
+     - Hạt ARM: verts có dominant là xương tay VÀ cách chuỗi tay
+       (nghỉ) ≤ armSeedDistMm (60 mm) — chắc chắn là thịt tay/ống
+       tay áo.
+     - Hạt TORSO: verts có dominant KHÔNG phải xương tay/ngón —
+       chắc chắn là thân/chân/vải/tóc.
+     - Các verts còn lại nhận nhãn của hạt GẦN NHẤT theo số bước
+       trên bề mặt mesh. Hòa (cùng khoảng cách): ưu tiên ARM —
+       hạt ARM được xếp trước trong hàng đợi, BFS giữ nhãn của
+       nguồn tới trước (giữ nguyên hành vi cũ ở vùng nách/vai).
+     Nhãn gắn theo VỊ TRÍ (verts trùng vị trí chia sẻ 1 node) vì
+     FBX tách đỉnh theo tam giác còn GLB giữ index. Trả về
+     Map mesh -> {labels: Int8Array theo split-vert (0=chưa gán,
+     1=ARM, 2=TORSO)} + stats. */
+  function labelArmVsTorso(THREE, clone, restArmChain) {
+    var out = new Map();
+    var stats = { meshes: 0, nodes: 0, armSeeds: 0, torsoSeeds: 0, armLabeled: 0, torsoLabeled: 0 };
+    if (!THREE || !restArmChain) return { labels: out, stats: stats };
+    var segs = armChainSegmentsFromCaptured(restArmChain);
+    if (!segs.length) return { labels: out, stats: stats };
+    clone.updateMatrixWorld(true);
+    clone.traverse(function (o) {
+      if (!o.isSkinnedMesh || !o.skeleton || !o.geometry) return;
+      var pos = o.geometry.attributes.position;
+      var sw = o.geometry.attributes.skinWeight;
+      var si = o.geometry.attributes.skinIndex;
+      if (!pos || !sw || !si) return;
+      var skelBones = o.skeleton.bones || [];
+      var n = pos.count;
+      /* dominant từng split-vert */
+      var dom = new Array(n);
+      for (var i = 0; i < n; i++) {
+        var bestW = 0, bestBn = null;
+        for (var k = 0; k < 4; k++) {
+          var w = skinW(sw, i, k);
+          if (!(w > 0)) continue;
+          var b = skelBones[skinI(si, i, k)];
+          if (!b) continue;
+          var bn = bare(b.name);
+          if (w > bestW) { bestW = w; bestBn = bn; }
+        }
+        dom[i] = bestBn;
+      }
+      /* hàn node theo vị trí (toFixed(5) ≈ 0,01 mm) */
+      var nodeOf = new Array(n);
+      var nodePos = [];
+      var nodeMap = {};
+      for (var j = 0; j < n; j++) {
+        var key = pos.getX(j).toFixed(5) + ',' + pos.getY(j).toFixed(5) + ',' + pos.getZ(j).toFixed(5);
+        var nd = nodeMap[key];
+        if (nd === undefined) {
+          nd = nodePos.length;
+          nodeMap[key] = nd;
+          nodePos.push([pos.getX(j), pos.getY(j), pos.getZ(j)]);
+        }
+        nodeOf[j] = nd;
+      }
+      var U = nodePos.length;
+      /* dominant từng node = influence lớn nhất trong các split-vert
+         cùng vị trí */
+      var nodeDom = new Array(U), nodeDomW = new Array(U);
+      for (var u0 = 0; u0 < U; u0++) nodeDomW[u0] = 0;
+      for (var m = 0; m < n; m++) {
+        var nn = nodeOf[m];
+        if (!dom[m]) continue;
+        var w2 = 0;
+        for (var k2 = 0; k2 < 4; k2++) {
+          var b2 = skelBones[skinI(si, m, k2)];
+          if (b2 && bare(b2.name) === dom[m]) w2 = Math.max(w2, skinW(sw, m, k2));
+        }
+        if (w2 > nodeDomW[nn]) { nodeDomW[nn] = w2; nodeDom[nn] = dom[m]; }
+      }
+      /* kề từ tam giác (index nếu có, không thì 3 đỉnh liên tiếp) */
+      var adj = [];
+      for (var a0 = 0; a0 < U; a0++) adj.push([]);
+      var idx = o.geometry.index;
+      var triCount = idx ? idx.count / 3 : n / 3;
+      function link(a, b) { if (a !== b) { adj[a].push(b); adj[b].push(a); } }
+      for (var t = 0; t < triCount; t++) {
+        var ia, ib, ic;
+        if (idx) { ia = nodeOf[idx.array[t * 3]]; ib = nodeOf[idx.array[t * 3 + 1]]; ic = nodeOf[idx.array[t * 3 + 2]]; }
+        else { ia = nodeOf[t * 3]; ib = nodeOf[t * 3 + 1]; ic = nodeOf[t * 3 + 2]; }
+        link(ia, ib); link(ib, ic); link(ic, ia);
+      }
+      /* hạt giống */
+      var label = new Array(U), dist = new Array(U);
+      for (var s0 = 0; s0 < U; s0++) { label[s0] = 0; dist[s0] = Infinity; }
+      var p = new THREE.Vector3();
+      var seeds = [];
+      for (var s = 0; s < U; s++) {
+        var dbn = nodeDom[s];
+        if (!dbn) continue;
+        if (isArmChainName(dbn)) {
+          p.set(nodePos[s][0], nodePos[s][1], nodePos[s][2]);
+          var dmin = Infinity;
+          for (var sg = 0; sg < segs.length; sg++) {
+            var d = segDist(THREE, p, segs[sg][0], segs[sg][1]);
+            if (d < dmin) dmin = d;
+          }
+          if (dmin * 1000 <= TARGETS.armSeedDistMm) {
+            label[s] = 1; dist[s] = 0; seeds.push(s); stats.armSeeds++;
+          }
+        } else if (!isFingerName(dbn)) {
+          label[s] = 2; dist[s] = 0; seeds.push(s); stats.torsoSeeds++;
+        }
+      }
+      /* BFS đa nguồn: hạt ARM xếp trước để hòa → ARM. */
+      var armQ = [], torsoQ = [];
+      seeds.forEach(function (q) { if (label[q] === 1) armQ.push(q); else torsoQ.push(q); });
+      var queue = armQ.concat(torsoQ);
+      var head = 0;
+      while (head < queue.length) {
+        var cur = queue[head++];
+        var nb = adj[cur];
+        for (var e = 0; e < nb.length; e++) {
+          var mm = nb[e];
+          if (dist[mm] === Infinity) {
+            dist[mm] = dist[cur] + 1;
+            label[mm] = label[cur];
+            queue.push(mm);
+          }
+        }
+      }
+      var labels = new Int8Array(n);
+      for (var v = 0; v < n; v++) labels[v] = label[nodeOf[v]] || 0;
+      var armL = 0, torsoL = 0;
+      for (var u = 0; u < U; u++) {
+        if (label[u] === 1) armL++;
+        else if (label[u] === 2) torsoL++;
+      }
+      stats.nodes += U; stats.armLabeled += armL; stats.torsoLabeled += torsoL; stats.meshes++;
+      out.set(o, { labels: labels });
+    });
+    return { labels: out, stats: stats };
+  }
+
+  /* Gỡ weight xương tay khỏi verts thân/vải/tóc (quy tắc C, xem
+     chú thích khối). Chạy SAU fixStrayFingerWeights (dominant đã
+     ổn định sau khi gỡ ngón), TRƯỚC bake. Lặp tối đa 4 vòng như
+     fix ngón (gỡ xong dominant đổi → kiểm lại). Orphan gán lại
+     theo donor gần nhất KHÔNG có weight tay/ngón, đo trên VỊ TRÍ
+     REST (geometry). Tham số `labeled` (tùy chọn): nhãn BFS đã
+     tính sẵn — applyV2FunToClone luôn truyền nhãn đóng băng (xem
+     chú thích khối); không truyền thì tự tính từ weights hiện tại. */
+  function fixStrayArmWeights(clone, opts, restArmChain, labeled) {
+    opts = opts || {};
+    var THREE = getTHREE();
+    var report = { distMm: TARGETS.armSeedDistMm, perRule: { C1: 0, CBFS: 0 }, totalFixed: 0, orphanVerts: 0, reassigned: 0, unresolvedOrphans: 0, maxDonorDistMm: 0, labeledTorso: 0, labeledArm: 0 };
+    if (!THREE) { report.error = 'Thiếu THREE.'; return report; }
+    clone.updateMatrixWorld(true);
+    if (!labeled) labeled = labelArmVsTorso(THREE, clone, restArmChain);
+    report.labeledTorso = labeled.stats.torsoLabeled;
+    report.labeledArm = labeled.stats.armLabeled;
+    var orphanList = [];
+    clone.traverse(function (o) {
+      if (!o.isSkinnedMesh || !o.skeleton || !o.geometry) return;
+      var pos = o.geometry.attributes.position;
+      var sw = o.geometry.attributes.skinWeight;
+      var si = o.geometry.attributes.skinIndex;
+      if (!pos || !sw || !si) return;
+      var skelBones = o.skeleton.bones || [];
+      var entry = labeled.labels.get(o);
+      var labels = entry ? entry.labels : null;
+      for (var i = 0; i < pos.count; i++) {
+        var changed = false;
+        for (var round = 0; round < 4; round++) {
+          var bestW = 0, bestBn = null;
+          for (var k = 0; k < 4; k++) {
+            var w = skinW(sw, i, k);
+            if (!(w > 0)) continue;
+            var b = skelBones[skinI(si, i, k)];
+            if (!b) continue;
+            var bn = bare(b.name);
+            if (w > bestW) { bestW = w; bestBn = bn; }
+          }
+          if (!bestBn || isFingerName(bestBn)) break; /* tay thật: không đụng */
+          var rule = null;
+          if (!isArmChainName(bestBn)) rule = 'C1';
+          else if (labels && labels[i] === 2) rule = 'CBFS';
+          if (!rule) break;
+          var removed = false;
+          for (var k2 = 0; k2 < 4; k2++) {
+            var w2 = skinW(sw, i, k2);
+            if (!(w2 > 0)) continue;
+            var b2 = skelBones[skinI(si, i, k2)];
+            if (b2 && isArmChainBone(b2)) {
+              report.perRule[rule]++;
+              report.totalFixed++;
+              setSkinW(sw, i, k2, 0);
+              changed = true;
+              removed = true;
+            }
+          }
+          if (!removed) break;
+          var s2 = 0;
+          for (var j2 = 0; j2 < 4; j2++) s2 += skinW(sw, i, j2);
+          if (s2 > 1e-6) {
+            for (var m2 = 0; m2 < 4; m2++) setSkinW(sw, i, m2, skinW(sw, i, m2) / s2);
+          } else break;
+        }
+        if (!changed) continue;
+        var sum = 0;
+        for (var j = 0; j < 4; j++) sum += skinW(sw, i, j);
+        if (sum > 1e-6) {
+          for (var m = 0; m < 4; m++) setSkinW(sw, i, m, skinW(sw, i, m) / sum);
+        } else {
+          report.orphanVerts++;
+          orphanList.push({ mesh: o, index: i, localPos: new THREE.Vector3().fromBufferAttribute(pos, i) });
+        }
+      }
+      sw.needsUpdate = true;
+    });
+    /* Donor: verts cùng mesh KHÔNG có influence tay/ngón, gần nhất
+       theo vị trí REST. */
+    if (orphanList.length) {
+      var donors = [];
+      clone.traverse(function (o) {
+        if (!o.isSkinnedMesh || !o.skeleton || !o.geometry) return;
+        var pos = o.geometry.attributes.position;
+        var sw = o.geometry.attributes.skinWeight;
+        var si = o.geometry.attributes.skinIndex;
+        if (!pos || !sw || !si) return;
+        var skelBones = o.skeleton.bones || [];
+        for (var i = 0; i < pos.count; i++) {
+          var hasArm = false, hasFinger = false, sum = 0;
+          for (var k = 0; k < 4; k++) {
+            var w = skinW(sw, i, k);
+            if (!(w > 0)) continue;
+            sum += w;
+            var b = skelBones[skinI(si, i, k)];
+            if (!b) continue;
+            if (isArmChainBone(b)) hasArm = true;
+            if (isFingerBone(b)) hasFinger = true;
+          }
+          if (sum > 1e-6 && !hasArm && !hasFinger) {
+            donors.push({ mesh: o, index: i, localPos: new THREE.Vector3().fromBufferAttribute(pos, i) });
+          }
+        }
+      });
+      orphanList.forEach(function (orph) {
+        var best = null, bestD = Infinity;
+        donors.forEach(function (d) {
+          if (d.mesh !== orph.mesh) return;
+          var dd = d.localPos.distanceTo(orph.localPos);
+          if (dd < bestD) { bestD = dd; best = d; }
+        });
+        if (!best) return;
+        var dsw = best.mesh.geometry.attributes.skinWeight;
+        var dsi = best.mesh.geometry.attributes.skinIndex;
+        var osw = orph.mesh.geometry.attributes.skinWeight;
+        var osi = orph.mesh.geometry.attributes.skinIndex;
+        for (var k = 0; k < 4; k++) {
+          setSkinW(osw, orph.index, k, skinW(dsw, best.index, k));
+          osi.array[orph.index * 4 + k] = skinI(dsi, best.index, k);
+        }
+        osw.needsUpdate = true;
+        osi.needsUpdate = true;
+        report.reassigned++;
+        var distMm = bestD * 1000;
+        if (distMm > report.maxDonorDistMm) report.maxDonorDistMm = +distMm.toFixed(1);
+      });
+    }
+    report.unresolvedOrphans = report.orphanVerts - report.reassigned;
+    report.pass = report.unresolvedOrphans === 0;
+    return report;
+  }
+
+  /* Đếm influence xương tay stray còn lại (sau fix phải = 0):
+     cùng định nghĩa với fixStrayArmWeights (C1 + C-BFS).
+     Tham số `labeled` (tùy chọn): nhãn BFS đóng băng từ trước
+     fix — bắt buộc dùng cùng nhãn với lúc fix (xem chú thích
+     khối R3-C); tính lại từ weights đã sửa sẽ đếm nhầm tay áo. */
+  function measureStrayArmWeights(clone, restArmChain, labeled) {
+    var THREE = getTHREE();
+    var out = { totalStray: 0, totalDominantStray: 0, perRule: { C1: 0, CBFS: 0 }, perBone: {} };
+    if (!THREE) return out;
+    clone.updateMatrixWorld(true);
+    if (!labeled) labeled = labelArmVsTorso(THREE, clone, restArmChain);
+    clone.traverse(function (o) {
+      if (!o.isSkinnedMesh || !o.skeleton || !o.geometry) return;
+      var pos = o.geometry.attributes.position;
+      var sw = o.geometry.attributes.skinWeight;
+      var si = o.geometry.attributes.skinIndex;
+      if (!pos || !sw || !si) return;
+      var skelBones = o.skeleton.bones || [];
+      var entry = labeled.labels.get(o);
+      var labels = entry ? entry.labels : null;
+      for (var i = 0; i < pos.count; i++) {
+        var bestW = 0, bestBn = null;
+        for (var k = 0; k < 4; k++) {
+          var w = skinW(sw, i, k);
+          if (!(w > 0)) continue;
+          var b = skelBones[skinI(si, i, k)];
+          if (!b) continue;
+          var bn = bare(b.name);
+          if (w > bestW) { bestW = w; bestBn = bn; }
+        }
+        if (!bestBn || isFingerName(bestBn)) continue;
+        var rule = null;
+        if (!isArmChainName(bestBn)) rule = 'C1';
+        else if (labels && labels[i] === 2) rule = 'CBFS';
+        if (!rule) continue;
+        for (var k2 = 0; k2 < 4; k2++) {
+          var w2 = skinW(sw, i, k2);
+          if (!(w2 > 0)) continue;
+          var b2 = skelBones[skinI(si, i, k2)];
+          if (b2 && isArmChainBone(b2)) {
+            out.totalStray++;
+            out.perRule[rule]++;
+            var bn2 = bare(b2.name);
+            out.perBone[bn2] = (out.perBone[bn2] || 0) + 1;
+          }
+        }
+        if (isArmChainName(bestBn)) out.totalDominantStray++;
+      }
+    });
+    return out;
+  }
+
   /* ============ R5 — T-POSE (tùy chọn, mặc định TẮT) ============ */
   function applyTPose(clone, opts) {
     opts = opts || {};
@@ -843,7 +1262,8 @@
     opts = opts || {};
     var report = {
       options: { tpose: !!opts.tpose, bareNames: !!opts.bareNames },
-      measureBefore: null, strayFix: null, strayAfterFix: null, tpose: null,
+      measureBefore: null, strayFix: null, strayAfterFix: null,
+      strayArmFix: null, strayArmAfterFix: null, tpose: null,
       wrists: null, fingers: null, bake: null, measureAfter: null,
       rootScale: null, bakeHeightCheck: null
     };
@@ -888,6 +1308,9 @@
     }
     var heightBefore = measureGeometryHeight(clone);
     report.measureBefore = measureHands(clone);
+    /* R3-C: chụp chuỗi tay nghỉ TRƯỚC mọi xoay (applyTPose xoay tay
+       55°) — dùng làm hạt giống BFS trong fixStrayArmWeights. */
+    var restArmChain = captureArmChain(getTHREE(), collectBones(clone));
     if (opts.tpose) report.tpose = applyTPose(clone, opts);
     report.wrists = normalizeWrists(clone, opts);
     report.fingers = straightenFingers(clone, opts);
@@ -901,6 +1324,15 @@
     var preview = previewBakedPositions(clone);
     report.strayFix = fixStrayFingerWeights(clone, opts, preview);
     report.strayAfterFix = measureStrayWeights(clone, preview);
+    /* R3-C (vòng chẩn đoán lần 2): gỡ weight tay khỏi thân/vải/tóc —
+       đo trên vị trí REST (geometry chưa bake) + chuỗi tay nghỉ đã
+       chụp ở trên. Chạy sau fix ngón, trước bake. Nhãn BFS tính MỘT
+       LẦN từ weights hiện tại (sau fix ngón, trước fix tay) rồi
+       ĐÓNG BĂNG dùng chung cho fix + đo-sau (xem chú thích R3-C). */
+    var armLabels = labelArmVsTorso(getTHREE(), clone, restArmChain);
+    report.strayArmFix = fixStrayArmWeights(clone, opts, restArmChain, armLabels);
+    report.strayArmAfterFix = measureStrayArmWeights(clone, restArmChain, armLabels);
+    report.strayArmFix.labelsFrozen = true;
     report.bake = bakePoseIntoGeometry(clone);
     report.measureAfter = measureHands(clone);
     /* Tự kiểm bake bằng geometry (sửa 2026-12-09): PASS cũ chỉ đo
@@ -929,6 +1361,8 @@
     }
     report.pass = !!(report.strayFix && report.strayFix.pass &&
       report.strayAfterFix && report.strayAfterFix.totalStray === 0 &&
+      report.strayArmFix && report.strayArmFix.pass &&
+      report.strayArmAfterFix && report.strayArmAfterFix.totalStray === 0 &&
       report.wrists && report.wrists.pass && report.fingers && report.fingers.pass &&
       report.bake && report.bake.pass &&
       report.bakeHeightCheck && report.bakeHeightCheck.pass &&
@@ -949,6 +1383,11 @@
     straightenFingers: straightenFingers,
     normalizeWrists: normalizeWrists,
     fixStrayFingerWeights: fixStrayFingerWeights,
+    isArmChainBone: isArmChainBone,
+    captureArmChain: captureArmChain,
+    labelArmVsTorso: labelArmVsTorso,
+    fixStrayArmWeights: fixStrayArmWeights,
+    measureStrayArmWeights: measureStrayArmWeights,
     applyTPose: applyTPose,
     previewBakedPositions: previewBakedPositions,
     measureGeometryHeight: measureGeometryHeight,
