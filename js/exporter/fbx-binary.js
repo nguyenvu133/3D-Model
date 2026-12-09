@@ -121,6 +121,20 @@
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+  /* FNV-1a 32-bit — hash nhanh, đồng bộ, đủ để dedup texture theo nội
+     dung trong 1 file (key còn kèm slot + độ dài bytes; va chạm 32-bit
+     với 2 ảnh khác nhau cùng độ dài là không đáng kể ở quy mô này, và
+     hậu quả xấu nhất chỉ là 2 ảnh khác nhau bị gộp nhầm 1 record —
+     xem ghi chú ở vòng dedup bên dưới). Không dùng crypto (bất đồng bộ,
+     writer đang chạy sync). */
+  function fnv1a32(bytes) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16);
+  }
 
   function node(name, props, children) {
     return { name: name, props: props || [], children: children || [] };
@@ -898,6 +912,12 @@
        trong Video.Content và Texture nối vào Material bằng OP kèm tên property. */
     const texRecords = [];
     const texReport = [];
+    /* [FBX1MB-Q] Số record trùng bytes đã gộp (để guard + báo cáo) —
+       khai báo ở scope hàm (cùng texRecords) vì report ở cuối write()
+       đọc nó; bản trước khai `let` trong khối if(embedTextures) nên
+       report ngoài khối ném ReferenceError và mọi lệnh ghi của
+       optimizer trả null (phát hiện qua harness Node 2026-12-09). */
+    let dedupedContent = 0;
     if (opts.embedTextures !== false) {
       /* Đường Mixamo (prepareMixamo: Save Mixamo / Save Mixamo Rig / Rig 1 Lượt /
          nút GLB → FBX — tất cả đều qua saveFBXMixamo): CHỈ nhúng map + normalMap.
@@ -918,7 +938,9 @@
         ['emissiveMap', 'EmissiveColor']
       ];
       const seen = {};
-      const provided = opts.textureBytes || null;   /* {matName:{slot:{b64,mime}}} — bytes lấy sẵn từ FBX nguồn */
+      const seenContent = {};   /* [FBX1MB-Q] key nội dung ảnh → texRecord đã đẩy (dedup theo byte) */
+      /* dedupedContent khai ở scope hàm (cùng texRecords) — không khai lại ở đây. */
+      const provided = opts.textureBytes || null;   /* {matUuid|matName:{slot:{b64,mime}}} — bytes lấy sẵn từ FBX nguồn */
       /* Fallback tên material: nút GLB→FBX trích textureBytes theo tên
          trong GLB; nếu tên material sau GLTFLoader/prepare lệch (vd
          material không tên) mà chỉ có đúng 1 material trong map thì
@@ -932,7 +954,12 @@
         const mt = (Array.isArray(m.material) ? m.material[0] : m.material) || {};
         SLOTS.forEach(function (s) {
           const tex = mt[s[0]];
-          var pbEntry = provided && provided[m.name] ? provided[m.name] : providedSingle;
+          /* [FBX1MB-Q] Tra provided theo UUID material TRƯỚC, tên sau:
+             2 material khác nhau có thể trùng TÊN (vd cùng 'Material')
+             → tra theo tên sẽ lấy nhầm ảnh của material đầu (mất màu
+             sai). UUID thì duy nhất; tên giữ lại cho caller cũ
+             (vd GLB→FBX key theo tên) + providedSingle. */
+          var pbEntry = (provided && (provided[mt.uuid] || provided[m.name])) || providedSingle;
           const pb = pbEntry ? pbEntry[s[0]] : null;
           if (!pb && (!tex || !tex.image)) return;
           /* [E1/E2 2026-12-02] Dedup theo MATERIAL (uuid) + slot, khong
@@ -947,10 +974,28 @@
           if (pb && pb.b64) enc = { bytes: b64ToBytes(pb.b64), mime: pb.mime || 'image/jpeg', w: pb.w || 0, h: pb.h || 0, flipped: false };
           else enc = encodeTextureToBytes(tex, s[0], opts);
           if (!enc || !enc.bytes.length) return;
-          texRecords.push({
+          /* [FBX1MB-Q] Dedup theo NỘI DUNG bytes (SAU khi encode):
+             2 material KHÁC nhau chung 1 ảnh (vd áo + da dùng chung
+             map, hoặc 2 Texture object khác nhau bọc cùng 1 ảnh) trước
+             đây nhúng 2 Video record trùng bytes vì matKey khác nhau.
+             Key = slot + độ dài + FNV-1a(bytes); trùng thì gộp matId
+             vào record đã có, không đẩy record mới. matIds là cùng 1
+             mảng tham chiếu nên vòng nối OP ở dưới tự nối đủ material. */
+          const contentKey = s[0] + '|' + enc.bytes.length + '|' + fnv1a32(enc.bytes);
+          var dupRec = seenContent[contentKey];
+          if (dupRec) {
+            dupRec.matIds.push(m.id);
+            dupRec.dedupedNames = dupRec.dedupedNames || [];
+            dupRec.dedupedNames.push(m.name);
+            dedupedContent++;
+            return;
+          }
+          var rec = {
             matId: m.id, matIds: seen[matKey].matIds, matName: m.name, propName: s[1], slot: s[0],
             bytes: enc.bytes, mime: enc.mime, w: enc.w, h: enc.h, flipped: enc.flipped, source: pb ? 'provided' : 'canvas'
-          });
+          };
+          seenContent[contentKey] = rec;
+          texRecords.push(rec);
         });
       });
 
@@ -992,7 +1037,7 @@
         (t.matIds || [t.matId]).forEach(function (mid) {
           connections.push({ type: 'OP', child: tid, parent: mid, prop: t.propName });
         });
-        texReport.push(t.matName + '.' + t.slot + ' → ' + t.propName + ' (' + t.mime + ' ' + t.w + 'x' + t.h + ', ' + Math.round(t.bytes.length / 1024) + 'KB' + (t.flipped ? ', flipped' : '') + (t.source === 'provided' ? ', from source' : '') + ')');
+        texReport.push(t.matName + '.' + t.slot + ' → ' + t.propName + ' (' + t.mime + ' ' + t.w + 'x' + t.h + ', ' + Math.round(t.bytes.length / 1024) + 'KB' + (t.flipped ? ', flipped' : '') + (t.source === 'provided' ? ', from source' : '') + (t.dedupedNames ? ', dedup ×' + (t.dedupedNames.length + 1) + ' material' : '') + ')');
       });
     }
 
@@ -1449,6 +1494,7 @@
         geometryIds: geoms.length,
         hasSkin: noSkeleton ? false : clusters.length > 0,
         textures: texRecords.length,
+        texturesDeduped: dedupedContent, /* [FBX1MB-Q] số record trùng bytes đã gộp (guard chống mất màu cộng vào textures khi so với kỳ vọng) */
         textureReport: texReport,
         upAxis: xformApplied ? ('baked: ' + upAxisName + ' → Y, feet at y=0') : 'kept as-is',
         srcUpAxis: upAxisName,

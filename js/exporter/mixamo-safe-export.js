@@ -104,7 +104,44 @@
      Trả { geometry, trisAfter, err } hoặc null khi không dùng được.
      targetError (tùy chọn): sai số tối đa cho phép (m) — mặc định
      0.01 (1cm). Nút "Tối ưu FBX <1MB" truyền 0.02 để giảm mạnh hơn
-     (mục tiêu 5k tris cần sai số lớn hơn 1cm mới đạt được). */
+     (mục tiêu 5k tris cần sai số lớn hơn 1cm mới đạt được).
+     [FBX1MB-Q 2026-12-09] Đo + sửa normal lật: computeVertexNormals()
+     toàn mesh sau simplify từng làm lật tới 10,6% normal ở mức 300K
+     (VERIFY.md). Từ vòng này decimateMeshopt SO SÁNH normal mới với
+     normal gốc theo từng đỉnh (meshopt chỉ đổi index nên số đỉnh và
+     thứ tự đỉnh không đổi): đỉnh nào dot(new, old) < 0 thì KHÔI PHỤC
+     normal gốc tại đỉnh đó, và trả thêm flippedCount / flippedPct /
+     normalsRestored để đường optimizer gate (err ≤ 0,01 m, lật ≤ 2%).
+     flippedPct đo TRƯỚC khi khôi phục — tức là tỉ lệ lật thật của
+     phép tính lại normal, không phải sau khi đã sửa. */
+  function restoreFlippedNormals(geometry, origNormalArray) {
+    var nAttr = geometry && geometry.attributes ? geometry.attributes.normal : null;
+    if (!nAttr || !nAttr.array || !origNormalArray || origNormalArray.length < nAttr.array.length) {
+      return { flippedCount: 0, flippedPct: 0, restoredCount: 0 };
+    }
+    var arr = nAttr.array;
+    var n = nAttr.count;
+    var flipped = 0;
+    for (var i = 0; i < n; i++) {
+      var ox = origNormalArray[i * 3], oy = origNormalArray[i * 3 + 1], oz = origNormalArray[i * 3 + 2];
+      var ol = Math.sqrt(ox * ox + oy * oy + oz * oz);
+      if (!(ol > 0)) continue; /* normal gốc bằng 0: không đánh giá được */
+      var nx = arr[i * 3], ny = arr[i * 3 + 1], nz = arr[i * 3 + 2];
+      var nl = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (!(nl > 0)) continue;
+      var dot = (nx * ox + ny * oy + nz * oz) / (nl * ol);
+      if (dot < 0) {
+        flipped++;
+        arr[i * 3] = ox; arr[i * 3 + 1] = oy; arr[i * 3 + 2] = oz;
+      }
+    }
+    /* Khôi phục đổi normal tại đỉnh lật → bounding không đổi (chỉ
+       normal), nhưng normal đã đổi nên needsUpdate cho chắc. */
+    if (flipped > 0 && nAttr) nAttr.needsUpdate = true;
+    return { flippedCount: flipped, flippedPct: n > 0 ? flipped / n : 0, restoredCount: flipped };
+  }
+  MixamoSafeExport.restoreFlippedNormals = restoreFlippedNormals;
+
   function decimateMeshopt(geometry, targetTris, targetError) {
     var THREE = window.THREE;
     var M = (typeof window !== 'undefined') ? window.MeshoptSimplifier : null;
@@ -138,12 +175,19 @@
       g.setAttribute(name, geometry.attributes[name].clone());
     });
     g.setIndex(new THREE.BufferAttribute(newIndex, 1));
-    /* Tam giác đổi → tính lại normal cho lưới mới (mịn, đúng hướng). */
+    /* Tam giác đổi → tính lại normal cho lưới mới (mịn, đúng hướng).
+       [FBX1MB-Q 2026-12-09] Giữ bản sao normal GỐC trước khi xóa:
+       đỉnh nào tính lại bị lật (dot < 0) thì khôi phục normal gốc
+       (xem restoreFlippedNormals) thay vì để normal lật làm mặt tối/
+       sai shading. flippedPct đo được trả về để optimizer gate. */
+    var origNormal = g.attributes.normal ? g.attributes.normal.array.slice() : null;
     if (g.attributes.normal) g.deleteAttribute('normal');
     g.computeVertexNormals();
+    var flip = restoreFlippedNormals(g, origNormal);
     g.computeBoundingBox();
     g.computeBoundingSphere();
-    return { geometry: g, trisAfter: Math.floor(newIndex.length / 3), err: err };
+    return { geometry: g, trisAfter: Math.floor(newIndex.length / 3), err: err,
+      flippedCount: flip.flippedCount, flippedPct: flip.flippedPct, normalsRestored: flip.restoredCount };
   }
   MixamoSafeExport.decimateMeshopt = decimateMeshopt;
 

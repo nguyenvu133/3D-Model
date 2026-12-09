@@ -258,7 +258,7 @@
     }
     var srcTris = Math.floor(idxArr.length / 3);
     if (srcTris <= targetTris) {
-      return Promise.resolve({ geometry: geometry, trisAfter: srcTris, err: 0, viaWorker: false, unchanged: true });
+      return Promise.resolve({ geometry: geometry, trisAfter: srcTris, err: 0, viaWorker: false, unchanged: true, flippedCount: 0, flippedPct: 0, normalsRestored: 0 });
     }
     function buildGeometry(newIndex, err) {
       var g = new THREE.BufferGeometry();
@@ -266,11 +266,37 @@
         g.setAttribute(name, geometry.attributes[name].clone());
       });
       g.setIndex(new THREE.BufferAttribute(newIndex, 1));
+      /* [FBX1MB-Q 2026-12-09] Giữ normal gốc như decimateMeshopt:
+         đỉnh nào computeVertexNormals() làm lật thì khôi phục normal
+         gốc; trả flippedPct để optimizer gate (err ≤ 0,01 m, lật ≤ 2%).
+         Dùng helper chung của MixamoSafeExport khi có, fallback đo
+         tay khi không (bridge không được phụ thuộc cứng vào MSE). */
+      var origNormal = g.attributes.normal ? g.attributes.normal.array.slice() : null;
       if (g.attributes.normal) g.deleteAttribute('normal');
       g.computeVertexNormals();
+      var flip = { flippedCount: 0, flippedPct: 0, restoredCount: 0 };
+      try {
+        var MSE = (typeof PixiStudio !== 'undefined') ? PixiStudio.MixamoSafeExport : null;
+        if (MSE && typeof MSE.restoreFlippedNormals === 'function') {
+          flip = MSE.restoreFlippedNormals(g, origNormal) || flip;
+        } else if (origNormal && g.attributes.normal) {
+          var arr = g.attributes.normal.array, n = g.attributes.normal.count, f = 0;
+          for (var i = 0; i < n; i++) {
+            var ox = origNormal[i * 3], oy = origNormal[i * 3 + 1], oz = origNormal[i * 3 + 2];
+            var ol = Math.sqrt(ox * ox + oy * oy + oz * oz);
+            var nx = arr[i * 3], ny = arr[i * 3 + 1], nz = arr[i * 3 + 2];
+            var nl = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (ol > 0 && nl > 0 && (nx * ox + ny * oy + nz * oz) / (nl * ol) < 0) {
+              f++; arr[i * 3] = ox; arr[i * 3 + 1] = oy; arr[i * 3 + 2] = oz;
+            }
+          }
+          flip = { flippedCount: f, flippedPct: n > 0 ? f / n : 0, restoredCount: f };
+        }
+      } catch (e) {}
       g.computeBoundingBox();
       g.computeBoundingSphere();
-      return { geometry: g, trisAfter: Math.floor(newIndex.length / 3), err: err, viaWorker: true };
+      return { geometry: g, trisAfter: Math.floor(newIndex.length / 3), err: err, viaWorker: true,
+        flippedCount: flip.flippedCount, flippedPct: flip.flippedPct, normalsRestored: flip.restoredCount };
     }
     function fallbackMainThread() {
       var MSE = (typeof PixiStudio !== 'undefined') ? PixiStudio.MixamoSafeExport : null;
@@ -278,8 +304,9 @@
         return Promise.reject(makeError('meshopt không khả dụng (cả worker lẫn main thread)', 'MESHOPT_UNAVAILABLE'));
       }
       var d = MSE.decimateMeshopt(geometry, targetTris, targetError);
-      if (!d) return Promise.resolve({ geometry: geometry, trisAfter: srcTris, err: 0, viaWorker: false, unchanged: true });
-      return Promise.resolve({ geometry: d.geometry, trisAfter: d.trisAfter, err: d.err, viaWorker: false });
+      if (!d) return Promise.resolve({ geometry: geometry, trisAfter: srcTris, err: 0, viaWorker: false, unchanged: true, flippedCount: 0, flippedPct: 0, normalsRestored: 0 });
+      return Promise.resolve({ geometry: d.geometry, trisAfter: d.trisAfter, err: d.err, viaWorker: false,
+        flippedCount: d.flippedCount || 0, flippedPct: d.flippedPct || 0, normalsRestored: d.normalsRestored || 0 });
     }
     /* Copy mảng trước khi transfer (postMessage transfer sẽ detach
        buffer gốc — geometry gốc vẫn cần dùng nếu fallback). */
@@ -292,7 +319,7 @@
         /* runTask đã fallback nội bộ (UNSUPPORTED) -> res đã là
            shape { geometry, trisAfter } của main thread. */
         if (res && res.geometry) return res;
-        if (res.unchanged) return { geometry: geometry, trisAfter: res.trisAfter, err: 0, viaWorker: true, unchanged: true };
+        if (res.unchanged) return { geometry: geometry, trisAfter: res.trisAfter, err: 0, viaWorker: true, unchanged: true, flippedCount: 0, flippedPct: 0, normalsRestored: 0 };
         return buildGeometry(res.index, res.err);
       })
       /* Worker lỗi chung (không chỉ UNSUPPORTED) -> fallback main thread. */
