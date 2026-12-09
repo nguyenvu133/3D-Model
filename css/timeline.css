@@ -9,20 +9,53 @@
   overflow: hidden;
 }
 
-/* --- Tabs + controls hàng trên --- */
+/* --- Tabs + controls hàng trên ---
+   FIX hscroll (P0-1/P1-2): toolbar là scroll container ngang — giữ 1 hàng,
+   không bóp/không ẩn control; cuộn được bằng chuột, vuốt chạm, phím.
+   Thanh cuộn nhìn thấy được: dày 10px, thumb #55556a tương phản nền panel.
+   (Đánh đổi như .topbar-actions đã có: tooltip [data-tooltip] hiện phía trên
+   nút sẽ bị cắt khi toolbar đang cuộn — hành vi có sẵn của studio.) --- */
 #timeline-toolbar {
   flex: none;
   display: flex; align-items: center; gap: 8px;
   padding: 8px 12px 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #55556a rgba(255,255,255,.06);
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }
-#timeline-toolbar .tl-gap { flex: 1; }
+#timeline-toolbar > * { flex: none; }
+/* Khoảng đệm co giãn khi vừa khung, còn đúng 8px khi tràn (để cuộn) */
+#timeline-toolbar .tl-gap { flex: 1 0 8px; }
+#timeline-toolbar::-webkit-scrollbar { height: 10px; }
+#timeline-toolbar::-webkit-scrollbar-track { background: rgba(255,255,255,.06); border-radius: 5px; }
+#timeline-toolbar::-webkit-scrollbar-thumb { background: #55556a; border-radius: 5px; }
+#timeline-toolbar::-webkit-scrollbar-thumb:hover { background: #6a6a85; }
 
-/* --- Playback controls --- */
+/* --- Playback controls ---
+   FIX hscroll (P0-2): như toolbar — 1 hàng cuộn ngang, thanh cuộn 10px
+   nhìn thấy được, không bóp nút. --- */
 .playback-row {
   flex: none;
   display: flex; align-items: center; gap: 8px;
   padding: 4px 12px 8px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #55556a rgba(255,255,255,.06);
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }
+.playback-row > * { flex: none; }
+.playback-row .pb-gap { flex: 1 0 8px; }
+.playback-row::-webkit-scrollbar { height: 10px; }
+.playback-row::-webkit-scrollbar-track { background: rgba(255,255,255,.06); border-radius: 5px; }
+.playback-row::-webkit-scrollbar-thumb { background: #55556a; border-radius: 5px; }
+.playback-row::-webkit-scrollbar-thumb:hover { background: #6a6a85; }
 .pb-btn {
   width: 28px; height: 28px;
   border-radius: 7px;

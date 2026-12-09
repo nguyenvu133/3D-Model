@@ -130,6 +130,23 @@ input[type="checkbox"].check { accent-color: var(--primary); width: 14px; height
 
 /* ---------- TABS ---------- */
 .tab-row { display: flex; gap: 2px; padding: 0; }
+/* FIX hscroll (P1-1 #re-tabs, P1-3 #inspector-tabs): hàng tab cuộn ngang thay
+   vì để tab cuối lòi khỏi panel — giữ nguyên thứ tự/nhãn tab, không bóp chữ.
+   Thanh cuộn nhìn thấy được: dày 10px, thumb #55556a tương phản nền panel. */
+#re-tabs, #inspector-tabs {
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex: none;
+  min-width: 0;
+  scrollbar-width: thin;
+  scrollbar-color: #55556a rgba(255,255,255,.06);
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+#re-tabs::-webkit-scrollbar, #inspector-tabs::-webkit-scrollbar { height: 10px; }
+#re-tabs::-webkit-scrollbar-track, #inspector-tabs::-webkit-scrollbar-track { background: rgba(255,255,255,.06); border-radius: 5px; }
+#re-tabs::-webkit-scrollbar-thumb, #inspector-tabs::-webkit-scrollbar-thumb { background: #55556a; border-radius: 5px; }
+#re-tabs::-webkit-scrollbar-thumb:hover, #inspector-tabs::-webkit-scrollbar-thumb:hover { background: #6a6a85; }
 .tab {
   padding: 7px 13px;
   border-radius: 8px;

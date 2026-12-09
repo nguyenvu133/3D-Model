@@ -167,6 +167,22 @@
   #tl-left-col { width: 108px; }
   .tl-track-row { font-size: 10px; padding: 0 4px 0 6px; }
 
+  /* FIX hscroll (P1-4): statusbar tràn 26px @390 (416px nội dung trong 390px),
+     làm #app rộng 416px. Không cuộn statusbar, không ẩn item trạng thái:
+     thu gap/padding + cho nhãn engine (thông tin tĩnh, ít quan trọng nhất)
+     cắt có kiểm soát bằng ellipsis; "AI: Not connected" và
+     "Autosave: ready" giữ nguyên vẹn. Nhãn đầy đủ còn trong title="" của
+     item (xem index.html). Đo sau sửa: xem FIX-NOTES.md. */
+  #statusbar { gap: 6px; padding: 0 6px; }
+  #statusbar .sb-item { min-width: 0; }
+  #sb-engine {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 96px;
+  }
+
   .modal { width: calc(100vw - 24px); }
   #task-loading { width: calc(100vw - 24px); }
 

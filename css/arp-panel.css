@@ -140,6 +140,11 @@
   overflow-x: auto;
   flex: none;
   scrollbar-width: thin;
+  /* FIX hscroll (tùy chọn): gợi ý còn tab phía sau — mờ mép phải, cùng mẫu
+     #workspace-nav.has-overflow. Lưu ý: mask phủ cả khi cửa sổ đủ rộng để
+     không tràn (lúc đó mép phải tab cuối mờ nhẹ, chỉ là thẩm mỹ). */
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent 100%);
 }
 .arp-tab {
   background: transparent;
