@@ -445,6 +445,30 @@
       });
     }
 
+    /* Topbar "Meshy→Mixamo FBX" (vòng Meshy→Mixamo FBX, 2026-12-09) →
+       xuất FBX 2013 CÓ RIG từ model Meshy (Bone_00x) đang load: đổi tên
+       xương sang mixamorig:* trên bản sao + tổng hợp Neck (Boss1) +
+       hiệu chỉnh Hips lật (naraka_girl). Ctrl+Shift+Y cũng chạy.
+       CHƯA kiểm chứng upload Mixamo thật (xem tooltip nút). */
+    const topMeshyMixamo = document.getElementById('btn-export-meshy-mixamo');
+    if (topMeshyMixamo) {
+      topMeshyMixamo.addEventListener('click', function () {
+        if (!PixiStudio.SaveManager) {
+          bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX', message: 'SaveManager chưa sẵn sàng.' });
+          return;
+        }
+        PixiStudio.SaveManager.save('fbx-meshy-mixamo');
+      });
+    }
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'Y' || e.key === 'y')) {
+        const t = e.target;
+        if (t && t.tagName && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+        e.preventDefault();
+        if (PixiStudio.SaveManager) PixiStudio.SaveManager.save('fbx-meshy-mixamo');
+      }
+    });
+
     /* Topbar "Xuất FBX chuẩn" → mở CỬA SỔ BẢNG chuẩn hóa Golden
        (PixiStudio.Modals, cùng pattern Save Center): bảng 6 bước đo thật
        từ model đang load, nút "Chuẩn hóa & Xuất FBX" chạy pipeline 5

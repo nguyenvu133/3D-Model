@@ -16,6 +16,12 @@
  *     người dùng biết model sẽ bị biến đổi)
  *   - Rig phải tên mixamorig:* thì Mixamo mới map xương chuẩn
  *   - 1 Skin chung cho nhiều mesh skin là giới hạn của exporter
+ * [2026-12-09, vòng Meshy→Mixamo FBX] Thêm check khi opts.meshy:
+ *   1 root duy nhất, trùng tên xương, xương non-leaf dài 0, bind pose
+ *   (matrixWorld NaN), xương Meshy Bone_00x chưa map, khớp bắt buộc
+ *   theo bảng MeshyBoneMap (Neck thiếu nhưng tổng hợp được → cảnh báo),
+ *   wrapper SmartRigArmature. Signature trả về giữ nguyên
+ *   { ok, errors, warnings, stats } (stats thêm các trường mới).
  *
  * Pure function trên THREE scene — không chạm DOM, không block
  * export: trả về { ok, errors, warnings, stats }, SaveManager chỉ
@@ -76,7 +82,8 @@
     opts = opts || {};
     var mode = opts.mode || 'rig';
     var errors = [], warnings = [];
-    var stats = { meshes: 0, tris: 0, bones: 0, mixamoBones: 0, skinnedMeshes: 0, height: 0, heightAxis: 'Y', hasTexture: false };
+    var stats = { meshes: 0, tris: 0, bones: 0, mixamoBones: 0, skinnedMeshes: 0, height: 0, heightAxis: 'Y', hasTexture: false,
+      roots: 0, leafBones: 0, duplicateNames: 0, zeroLengthBones: 0, unmappedMeshy: 0, armatureWrappers: 0, meshyRequiredOk: false };
 
     if (!root || !root.traverse) {
       return { ok: false, errors: ['Không có model để kiểm tra'], warnings: warnings, stats: stats };
@@ -124,6 +131,94 @@
       warnings.push('Không có texture — model sẽ không có màu trên Mixamo (X Bot.fbx gốc cũng không có texture)');
     if (c.boneVisualSkipped > 0)
       warnings.push('Đã bỏ ' + c.boneVisualSkipped + ' mesh trang trí của xương (joint sphere) — không xuất ra FBX');
+
+    /* --- vòng Meshy→Mixamo FBX (2026-12-09): 1 root, trùng tên, xương
+       dài 0, bind pose, xương Meshy chưa map, wrapper SmartRigArmature.
+       Chạy trên model GỐC (trước khi bỏ skeleton / đổi tên) khi
+       opts.meshy === true; ở đường mesh-only cũ (không còn xương)
+       các check này tự qua vì c.bones rỗng. --- */
+    var roots = [], nameCount = {}, dupNames = [], zeroLen = [], leafBones = 0;
+    var unmappedMeshy = [], badBind = [];
+    var tmpV = (window.THREE) ? new THREE.Vector3() : null;
+    c.bones.forEach(function (b) {
+      var nm = b.name || '';
+      nameCount[nm] = (nameCount[nm] || 0) + 1;
+      if (/^Bone_\d+$/.test(nm)) unmappedMeshy.push(nm);
+      /* root = xương không có xương tổ tiên nào. */
+      var hasBoneAncestor = false, w = b.parent;
+      while (w) { if (w.isBone) { hasBoneAncestor = true; break; } w = w.parent; }
+      if (!hasBoneAncestor) roots.push(b);
+      /* leaf = không có con là xương. */
+      var boneKids = (b.children || []).filter(function (k) { return k.isBone; });
+      if (!boneKids.length) { leafBones++; return; }
+      /* non-leaf dài 0 = mọi con xương đều trùng vị trí (dưới 1µm). */
+      if (tmpV) {
+        var bp = new THREE.Vector3(); b.getWorldPosition(bp);
+        var maxD = 0;
+        boneKids.forEach(function (k) {
+          var kp = new THREE.Vector3(); k.getWorldPosition(kp);
+          var d = bp.distanceTo(kp);
+          if (d > maxD) maxD = d;
+        });
+        if (maxD < 0.000001) zeroLen.push(nm + ' (con gần nhất ' + (maxD * 1000).toFixed(3) + ' mm)');
+      }
+      /* bind pose hợp lệ: matrixWorld + local transform hữu hạn. */
+      var els = b.matrixWorld ? b.matrixWorld.elements : [];
+      for (var ei = 0; ei < els.length; ei++) {
+        if (!isFinite(els[ei])) { badBind.push(nm + ' (matrixWorld NaN/Infinity)'); break; }
+      }
+    });
+    Object.keys(nameCount).forEach(function (n) { if (nameCount[n] > 1) dupNames.push(n + ' ×' + nameCount[n]); });
+    stats.roots = roots.length;
+    stats.leafBones = leafBones;
+    stats.duplicateNames = dupNames.length;
+    stats.zeroLengthBones = zeroLen.length;
+    stats.unmappedMeshy = unmappedMeshy.length;
+    /* Wrapper kiểu SmartRigArmature: node Object3D (không phải xương)
+       chứa toàn bộ xương — writer bỏ nó khi xuất (chỉ giữ 1 Armature
+       Null riêng), nhưng >1 wrapper chứa xương thì gốc mơ hồ. */
+    var wrappers = 0;
+    root.traverse(function (o) {
+      if (o.isBone || o.isMesh) return;
+      var hasBoneBelow = false;
+      o.traverse(function (d) { if (d.isBone) hasBoneBelow = true; });
+      if (hasBoneBelow && o !== root) wrappers++;
+    });
+    stats.armatureWrappers = wrappers;
+    if (c.bones.length) {
+      if (roots.length > 1)
+        errors.push(roots.length + ' xương gốc (' + roots.map(function (r) { return r.name; }).join(', ') + ') — Mixamo cần 1 skeleton root duy nhất (Hips)');
+      if (dupNames.length)
+        errors.push('Trùng tên xương: ' + dupNames.slice(0, 5).join(', ') + (dupNames.length > 5 ? ' (+' + (dupNames.length - 5) + ')' : ''));
+      if (zeroLen.length)
+        errors.push('Xương dài 0 (non-leaf, con trùng vị trí): ' + zeroLen.slice(0, 5).join('; '));
+      if (badBind.length)
+        errors.push('Bind pose không hợp lệ: ' + badBind.slice(0, 5).join('; '));
+      if (wrappers > 1)
+        warnings.push(wrappers + ' wrapper chứa xương (kiểu SmartRigArmature) — chỉ 1 wrapper được giữ làm gốc, kiểm tra lại cây xương');
+      /* Xương Meshy chưa map: ở đường Meshy (opts.meshy) là lỗi chặn;
+         ở đường rig thường chỉ cảnh báo (model khác vẫn xuất được). */
+      if (unmappedMeshy.length) {
+        var unmappedMsg = unmappedMeshy.length + ' xương Meshy chưa map (' + unmappedMeshy.slice(0, 5).join(', ') + (unmappedMeshy.length > 5 ? '…' : '') + ') — dùng nút Meshy→Mixamo FBX để đổi tên';
+        if (opts.meshy) errors.push(unmappedMsg);
+        else warnings.push(unmappedMsg);
+      }
+      /* Khớp bắt buộc theo bảng Meshy (chỉ khi opts.meshy + có module map). */
+      var MBM = (typeof window !== 'undefined' && window.PixiStudio) ? window.PixiStudio.MeshyBoneMap : null;
+      if (opts.meshy && MBM) {
+        var det = MBM.detectModel(c.bones.map(function (b) { return b.name; }));
+        if (det.modelId === 'boss1' || det.modelId === 'naraka_girl') {
+          var req = MBM.checkRequired(c.bones.map(function (b) { return b.name; }), det.modelId);
+          var missingHard = req.core17.missing.filter(function (m) { return req.synthesizable.indexOf(m) < 0; });
+          if (missingHard.length)
+            errors.push('Thiếu khớp bắt buộc Mixamo (' + det.modelId + '): ' + missingHard.join(', '));
+          if (req.synthesizable.length)
+            warnings.push('Thiếu Neck (' + det.modelId + ') — sẽ tổng hợp 1 xương Neck tại điểm giữa Chest→Head khi xuất (không phá skin)');
+          if (req.meshy19.missing.length === 0 && req.core17.missing.length === 0)
+            stats.meshyRequiredOk = true;
+        }
+      }
+    }
 
     return { ok: errors.length === 0, errors: errors, warnings: warnings, stats: stats };
   };

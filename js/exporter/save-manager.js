@@ -34,6 +34,7 @@
     { id: 'fbx-mixamo', name: 'FBX Mixamo (MÀU + auto-rig)', ext: '.fbx', icon: 'wand', real: true, desc: 'FBX 2013 BINARY đã sửa cho Mixamo: mesh-only (Mixamo tự auto-rig), hướng +Y, đáy y=0, cao 1.8, mặt +Z, MẶT KÍN — VÀ nhúng texture vào Video.Content + nối Texture→Material (DiffuseColor/NormalMap) nên model có MÀU khi lên Mixamo.' },
     { id: 'blend-kit', name: 'BLEND — Blender Import Kit', ext: '.zip', icon: 'model', real: true, desc: 'ZIP: model.glb + script .py chạy trong Blender (Scripting → Run) tạo mesh+texture thật → Save As .blend' },
     { id: 'fbx-mixamo-rig', name: 'FBX 2013 Mixamo-safe (mesh-only, tự auto-rig)', ext: '.fbx', icon: 'model', real: true, desc: 'FBX 2013 (version 7300) Mixamo-safe: file xuất ra là mesh-only (Mixamo tự auto-rig) + texture nhúng, < 50k tris. Khung 65 xương mixamorig:* chỉ dựng TRONG SCENE để làm animation, KHÔNG xuất xương ra file — vì file có xương bị Mixamo từ chối ở bước map-skeleton (xem MIXAMO_EXPORT_FIX.md Lần 4).' },
+    { id: 'fbx-meshy-mixamo', name: 'FBX Meshy→Mixamo (CÓ RIG — cần kiểm chứng upload)', ext: '.fbx', icon: 'model', real: true, desc: 'FBX 2013 (version 7300) CÓ RIG từ model Meshy Smart Rig (Bone_00x) đang load: đổi tên xương sang mixamorig:* trên BẢN SAO, tổng hợp Neck cho Boss1, hiệu chỉnh Hips lật cho naraka_girl, giữ nguyên mesh/materials/textures/skin weights/clips. CHƯA kiểm chứng upload Mixamo thật — file có xương từng bị Mixamo từ chối (Lần 4); dùng cho Blender/Unity thì chắc chắn, lên Mixamo phải thử upload trước khi tin.' },
     { id: 'obj', name: 'OBJ', ext: '.obj', icon: 'file', real: true, desc: 'Wavefront — chỉ geometry, phổ biến Universal' },
     { id: 'obj-color', name: 'OBJ + MTL + Texture (ZIP CÓ MÀU)', ext: '.zip', icon: 'scene', real: true, desc: 'ZIP: model.obj + model.mtl + ảnh texture (map_Kd / norm). OBJ chỉ mang màu khi đi kèm .mtl và ảnh — ZIP giữ đủ bộ 3 để Blender/Maya/Unity/Mixamo import ra CÓ MÀU.' },
     { id: 'stl', name: 'STL', ext: '.stl', icon: 'print', real: true, desc: '3D Printing — binary mesh không màu' },
@@ -1970,6 +1971,229 @@ tỉ lệ.
     });
   }
 
+  /* ============================================================
+     MESHY → MIXAMO FBX (vòng 2026-12-09) — KIỂM TRA TIỀN XUẤT
+     ------------------------------------------------------------
+     Chạy validator trên model GỐC (opts.meshy → xương Bone_00x chưa
+     map + khớp bắt buộc thiếu là lỗi chặn ở đây) rồi clone + map
+     bằng MeshyBoneMap và kiểm lại trên clone ĐÃ MAP. Trả về
+     { before, afterMap, mapReport, verdict } — `before` là chẩn đoán
+     cho người dùng, `afterMap` mới là trạng thái file sẽ xuất.
+     Không ghi file, không đụng scene gốc.
+     ============================================================ */
+  function checkMeshyMixamo(target) {
+    var V = PixiStudio.MixamoValidator;
+    var MBM = PixiStudio.MeshyBoneMap;
+    if (!target) return { ok: false, error: 'Chưa có model nào để kiểm tra.' };
+    if (!V) return { ok: false, error: 'Thiếu module MixamoValidator.' };
+    if (!MBM) return { ok: false, error: 'Thiếu module MeshyBoneMap.' };
+    var before, afterMap = null, mapReport = null;
+    try {
+      var rb = V.check(target, { mode: 'rig', meshy: true });
+      before = { ok: rb.ok, errors: rb.errors, warnings: rb.warnings, stats: rb.stats, summary: V.summary(rb) };
+    } catch (e) {
+      return { ok: false, error: 'Validator lỗi: ' + String(e && e.message || e) };
+    }
+    /* Clone + map rồi kiểm lại: trạng thái này mới quyết định xuất. */
+    try {
+      var clone = cloneModelForExport(target);
+      mapReport = MBM.applyToClone(clone, {});
+      if (mapReport.error) {
+        return { ok: false, before: before, afterMap: null, mapReport: mapReport, verdict: 'FAIL — ' + mapReport.error };
+      }
+      var ra = V.check(clone, { mode: 'rig' });
+      afterMap = { ok: ra.ok, errors: ra.errors, warnings: ra.warnings, stats: ra.stats, summary: V.summary(ra) };
+    } catch (e) {
+      return { ok: false, before: before, afterMap: null, mapReport: mapReport, verdict: 'FAIL — clone/map lỗi: ' + String(e && e.message || e) };
+    }
+    var verdict = afterMap.ok
+      ? 'PASS — sẵn sàng xuất FBX Meshy→Mixamo (' + (mapReport.modelId || '?') + ')'
+      : 'FAIL — sau khi map vẫn còn lỗi: ' + afterMap.errors.join('; ');
+    return { ok: afterMap.ok, before: before, afterMap: afterMap, mapReport: mapReport, verdict: verdict };
+  }
+  SaveManager.checkMeshyMixamo = checkMeshyMixamo;
+
+  /* ============================================================
+     MESHY → MIXAMO FBX (vòng 2026-12-09)
+     ------------------------------------------------------------
+     Xuất FBX 2013 (7300) CÓ RIG từ model Meshy Smart Rig (Bone_00x)
+     đang load — GIỮ nguyên mesh/materials/textures/skin weights/
+     clips và cấu trúc GLB, chỉ đổi tên xương theo bảng MeshyBoneMap
+     TRÊN CLONE (không đụng scene gốc):
+       1. checkMeshyMixamo: validator gốc + clone/map + validator lại.
+       2. Clone (cloneModelForExport) → applyToClone: đổi tên
+          Bone_00x → mixamorig:*, tổng hợp Neck cho Boss1 (điểm giữa
+          Chest→Head, Head giữ nguyên world + weights), hiệu chỉnh
+          Hips lật cho naraka_girl (chỉ đổi frame cục bộ, world +
+          skin giữ nguyên).
+       3. Đổi tên cả track clip theo renameMap (ArpExport.
+          prepareAnimations, bakeFps:0, rootMotion:true — giữ nguyên
+          clip, không bake/không bỏ root motion).
+       4. FBXBinary.write(clone, {version:7300, keepSkeleton:true,
+          prepareMixamo:true (chỉ để lấy công thức 2 texture
+          map+normalMap), mixamoNames:false (tên binary chuẩn
+          'Name\x00\x01Class' — Blender 5.1.2 yêu cầu), upAxis:'Y',
+          autoScale:true}).
+     GIỚI HẠN HỦY (cancel): FBXBinary.write chạy SYNC trên main
+     thread nên nút Hủy chỉ chặn được TRƯỚC khi ghi (kiểm tra
+     cancelFlag ở mốc 10/35/60/90); đã bắt đầu ghi thì phải chờ
+     xong. Nút Hủy lấy từ WorkerBridge.runWithProgress (tạo động,
+     không sửa index.html); thiếu WorkerBridge thì chạy không có
+     nút Hủy.
+     GIỚI HẠN MIXAMO: file CÓ XƯƠNG từng bị Mixamo từ chối ở bước
+     map-skeleton (MIXAMO_EXPORT_FIX.md Lần 4) — nút này CHƯA được
+     kiểm chứng bằng upload Mixamo thật. Notify sau khi xuất ghi rõ.
+     ============================================================ */
+  function saveFBXMeshyMixamo(target, modelName, finish, fmt) {
+    var cancelFlag = { cancelled: false };
+    var WB = PixiStudio.WorkerBridge;
+    PixiStudio.Notifications.updateLoading(5, 'Kiểm tra tiền xuất Meshy→Mixamo…');
+    var flow = new Promise(function (resolve) {
+      setTimeout(function () {
+        try {
+          if (cancelFlag.cancelled) { resolve(null); return; }
+          /* Bước 1 — kiểm tra tiền xuất (gốc + sau map). */
+          var chk = checkMeshyMixamo(target);
+          if (!chk.ok) {
+            PixiStudio.Notifications.hideLoading();
+            bus.emit('notify', {
+              type: 'error', title: 'Meshy→Mixamo — chưa đủ điều kiện',
+              message: (chk.verdict || chk.error || 'Kiểm tra thất bại.') +
+                (chk.before && chk.before.errors.length ? ' (Trước khi map: ' + chk.before.errors.slice(0, 3).join('; ') + ')' : ''),
+              duration: 12000
+            });
+            resolve(null);
+            return;
+          }
+          var mapReport = chk.mapReport;
+          PixiStudio.Notifications.updateLoading(35, 'Đổi tên xương Meshy→Mixamo trên bản sao…');
+          setTimeout(function () {
+            try {
+              if (cancelFlag.cancelled) { resolve(null); return; }
+              /* Bước 2 — clone + map lại (checkMeshyMixamo đã làm 1 lần
+                 để kiểm tra; làm lại ở đây để clone dùng để ghi là clone
+                 mới nhất, không tái dùng clone đã qua validator). */
+              var clone = cloneModelForExport(target);
+              var rep = PixiStudio.MeshyBoneMap.applyToClone(clone, {});
+              if (rep.error) {
+                PixiStudio.Notifications.hideLoading();
+                bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX lỗi', message: rep.error });
+                resolve(null);
+                return;
+              }
+              PixiStudio.Notifications.updateLoading(55, 'Chờ texture decode để nhúng màu vào FBX…');
+              var MSE0 = PixiStudio.MixamoSafeExport;
+              var readyP = (MSE0 && MSE0.waitMeshoptReady) ? MSE0.waitMeshoptReady(5000) : Promise.resolve(false);
+              Promise.all([waitForTextures(clone, 8000), readyP]).then(function (results) {
+                var tx = results[0];
+                setTimeout(function () {
+                  try {
+                    if (cancelFlag.cancelled) { resolve(null); return; }
+                    /* Bước 3 — clips (nếu có): đổi tên track theo map. */
+                    var anims = [];
+                    var clipWarn = '';
+                    try {
+                      var ARP = PixiStudio.ArpExport;
+                      if (ARP && ARP.listClipsForExport && ARP.prepareAnimations) {
+                        var clips = ARP.listClipsForExport(target).map(function (e) { return e.clip; });
+                        var ap = ARP.prepareAnimations(clone, { clips: clips, bakeFps: 0, rootMotion: true }, rep.renameMap);
+                        anims = ap.animations || [];
+                      }
+                    } catch (e) { clipWarn = 'clip không xuất được (' + String(e && e.message || e) + ') — file ra không có animation'; }
+                    PixiStudio.Notifications.updateLoading(75, 'Ghi FBX 2013 có rig (đổi tên xương + skin giữ nguyên)…');
+                    setTimeout(function () {
+                      try {
+                        /* ĐIỂM HỦY CUỐI: sau mốc này FBXBinary.write chạy
+                           sync không dừng được — kiểm tra lần cuối. */
+                        if (cancelFlag.cancelled) {
+                          PixiStudio.Notifications.hideLoading();
+                          bus.emit('notify', { type: 'warning', title: 'Meshy→Mixamo FBX', message: 'Đã hủy trước khi ghi file — chưa tạo file nào.' });
+                          resolve(null);
+                          return;
+                        }
+                        var res = PixiStudio.FBXBinary.write(clone, {
+                          version: 7300,                    /* FBX 2013 — Mixamo chỉ nhận ≤ 2013 */
+                          keepSkeleton: true,               /* CÓ RIG — khác đường mesh-only */
+                          noSkeleton: false,
+                          prepareMixamo: true,              /* chỉ để lấy công thức 2 texture map+normalMap */
+                          /* mixamoNames: FALSE (đo 2026-12-09): tên binary
+                             chuẩn 'Name\x00\x01Class'. mixamoNames:true
+                             (dạng 'Class::Name') chỉ chứng minh được cho
+                             file mesh-only lên Mixamo; với file CÓ RIG nó
+                             làm Blender 5.1.2 import FAIL (ValueError tại
+                             elem_split_name_class — tên thiếu hậu tố
+                             \x00\x01Class) và FBXLoader đọc sai tên xương.
+                             FBX SDK (Mixamo/fbx2gltf) đọc đúng cả 2 dạng,
+                             nên dạng chuẩn binary là lựa chọn an toàn. */
+                          mixamoNames: false,
+                          upAxis: 'Y',
+                          autoScale: true,
+                          includeTextures: true,
+                          embedTextures: true,
+                          animations: anims,
+                          fps: 30
+                        });
+                        var blob = new Blob([res.bytes], { type: 'application/octet-stream' });
+                        var name = buildFileName(modelName, 'meshy-mixamo', fmt ? fmt.ext : '.fbx');
+                        finish(blob, { mixamo: true, textures: res.report.textures, bones: res.report.bones, hasSkin: res.report.hasSkin }, name);
+                        var r = res.report;
+                        var warn = [];
+                        if (mapReport.neck && mapReport.neck.ok) warn.push('Boss1: đã tổng hợp Neck (Chest→Head ' + mapReport.neck.neckLengthChestToHead.toFixed(3) + ' m, Neck→Head ' + mapReport.neck.neckToHeadLength.toFixed(3) + ' m)');
+                        if (mapReport.hips && mapReport.hips.applied) warn.push('naraka_girl: Hips đã hiệu chỉnh ' + mapReport.hips.beforeDeg.toFixed(1) + '° → ' + mapReport.hips.afterDeg.toFixed(1) + '° (world + skin giữ nguyên)');
+                        if (mapReport.inferredRenamed && mapReport.inferredRenamed.length) warn.push('ngón tay map theo suy luận vị trí (' + mapReport.inferredRenamed.length + ' xương) — kiểm tra lại tay trên Mixamo');
+                        if (!r.textures && tx.total) warn.push('texture chưa decode xong (' + tx.ready + '/' + tx.total + ') — file sẽ KHÔNG có màu');
+                        if (clipWarn) warn.push(clipWarn);
+                        (chk.afterMap.warnings || []).forEach(function (w) { warn.push(w); });
+                        bus.emit('notify', {
+                          type: 'warning',
+                          title: 'FBX Meshy→Mixamo đã lưu (CHƯA kiểm chứng upload)',
+                          message: 'FBX 2013 (version ' + r.version + ') · ' + rep.renamed + ' xương đổi tên → mixamorig:* · ' + (r.bones || 0) + ' xương · skin ' + (r.hasSkin ? 'giữ nguyên' : 'KHÔNG CÓ') + ' · ' + r.meshes + ' mesh · ' + r.textures + ' texture nhúng · ' + (anims.length ? anims.length + ' clip' : '0 clip (gốc không có clip)') + ' · ' + U.formatBytes(r.bytes) +
+                            ' — ⚠️ File CÓ XƯƠNG: Mixamo từng từ chối loại file này ở bước map-skeleton (Lần 4). PHẢI thử upload mixamo.com trước khi tin; nếu Mixamo từ chối thì dùng nút Save Mixamo (mesh-only) như cũ.' +
+                            (warn.length ? ' LƯU Ý: ' + warn.join('; ') : ''),
+                          duration: 20000
+                        });
+                        resolve(null);
+                      } catch (err) {
+                        PixiStudio.Notifications.hideLoading();
+                        bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX lỗi', message: String(err && err.message || err) });
+                        resolve(null);
+                      }
+                    }, 40);
+                  } catch (err) {
+                    PixiStudio.Notifications.hideLoading();
+                    bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX lỗi', message: String(err && err.message || err) });
+                    resolve(null);
+                  }
+                }, 40);
+              });
+            } catch (err) {
+              PixiStudio.Notifications.hideLoading();
+              bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX lỗi', message: String(err && err.message || err) });
+              resolve(null);
+            }
+          }, 40);
+        } catch (err) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX lỗi', message: String(err && err.message || err) });
+          resolve(null);
+        }
+      }, 30);
+    });
+    /* Progress overlay + nút Hủy (tạo động qua WorkerBridge, không sửa
+       index.html). Hủy chỉ có tác dụng TRƯỚC khi ghi file (xem trên). */
+    if (WB && WB.runWithProgress) {
+      var handle = WB.runWithProgress('Đang xuất FBX Meshy→Mixamo…', flow, { cancellable: true });
+      var origCancel = handle.cancel;
+      handle.cancel = function () {
+        cancelFlag.cancelled = true;
+        if (WB) WB.cancelAll();
+        origCancel();
+      };
+      return handle.promise;
+    }
+    return flow;
+  }
+
   function saveFBXBinary(target, modelName, finish, fmt) {
     /* Lần 7 (11-2026) — preset Mixamo KHÔNG được ghi skeleton: file có
        xương (A-pose, chỉ 24/65 xương có skin) bị Mixamo từ chối ở bước
@@ -2825,6 +3049,21 @@ tỉ lệ.
           return Promise.resolve(null);
         }
         return saveFBXMixamoRig(target, modelName, finish, fmt);
+      }
+
+      /* ===== FBX 2013 Meshy→Mixamo (CÓ RIG, đổi tên Bone_00x) ===== */
+      case 'fbx-meshy-mixamo': {
+        if (!PixiStudio.FBXBinary) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX', message: 'Thiếu module FBXBinary.' });
+          return Promise.resolve(null);
+        }
+        if (!PixiStudio.MeshyBoneMap) {
+          PixiStudio.Notifications.hideLoading();
+          bus.emit('notify', { type: 'error', title: 'Meshy→Mixamo FBX', message: 'Thiếu module MeshyBoneMap (js/rigging/meshy-bone-map.js chưa load).' });
+          return Promise.resolve(null);
+        }
+        return saveFBXMeshyMixamo(target, modelName, finish, fmt);
       }
 
       /* ===== OBJ + MTL + TEXTURE (ZIP) — OBJ "có màu" ===== */
